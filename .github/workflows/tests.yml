@@ -75,11 +75,18 @@ jobs:
           node-version: "22"
           package-manager-cache: false
 
-      - name: Prepare
+      - name: Install locked dependencies and plan checks
+        timeout-minutes: 8
         id: prepare
         run: |
           corepack enable
-          bash scripts/ci-hosted.sh prepare "${{ matrix.job }}" >/dev/null 2>&1
+          bash scripts/ci-hosted.sh prepare >/dev/null 2>&1
+
+      - name: Install document and media tools
+        if: matrix.job == 'host'
+        id: tools
+        timeout-minutes: 8
+        run: bash scripts/ci-hosted.sh tools >/dev/null 2>&1
 
       # Never publish source output, dependency caches, reports or traces.
       - name: Browser runtime and client fixtures
@@ -87,17 +94,17 @@ jobs:
         run: bash scripts/ci-hosted.sh runtime >/dev/null 2>&1
 
       - name: Static checks and builds
-        if: ${{ !cancelled() && matrix.job == 'host' && steps.prepare.outcome == 'success' }}
+        if: ${{ !cancelled() && matrix.job == 'host' && steps.tools.outcome == 'success' }}
         run: bash scripts/ci-hosted.sh static >/dev/null 2>&1
 
       - name: Vitest and PostgreSQL
-        if: ${{ !cancelled() && matrix.job == 'host' && steps.prepare.outcome == 'success' }}
+        if: ${{ !cancelled() && matrix.job == 'host' && steps.tools.outcome == 'success' }}
         env:
           HOST_DATABASE: postgresql://sop_plus_ci:disposable-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}
         run: bash scripts/ci-hosted.sh vitest >/dev/null 2>&1
 
       - name: Go and Python
-        if: ${{ !cancelled() && matrix.job == 'host' && steps.prepare.outcome == 'success' }}
+        if: ${{ !cancelled() && matrix.job == 'host' && steps.tools.outcome == 'success' }}
         run: bash scripts/ci-hosted.sh polyglot >/dev/null 2>&1
 
       - name: Browser groups
