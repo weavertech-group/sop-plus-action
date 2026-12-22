@@ -63,4 +63,4 @@ jobs:
           DOCKER_CONFIG="$(mktemp -d)"
           trap 'rm -rf "$DOCKER_CONFIG"' EXIT
           printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker manifest inspect ghcr.io/weavertech-group/sop-plus-ci-runtime@sha256:66ca907b0295a1aad16b6bb779ea16d2937ad524e8d00e966996096b6afbf4ab >/dev/null
+          docker pull ghcr.io/weavertech-group/sop-plus-ci-runtime@sha256:66ca907b0295a1aad16b6bb779ea16d2937ad524e8d00e966996096b6afbf4ab >/dev/null
