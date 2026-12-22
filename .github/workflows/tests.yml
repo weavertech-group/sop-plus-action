@@ -13,9 +13,7 @@ on:
         required: true
         type: string
 
-permissions:
-  contents: read
-  packages: read
+permissions: {}
 
 concurrency:
   group: tests-${{ inputs.group }}
@@ -40,27 +38,67 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 12
+    defaults:
+      run:
+        shell: bash
+    env:
+      LANG: C.UTF-8
+      LC_ALL: C.UTF-8
+      SOURCE_SHA: ${{ inputs.source_sha }}
+      CI_BASE_SHA: ${{ inputs.base_sha }}
     steps:
       - name: Validate revision
-        env:
-          SOURCE_SHA: ${{ inputs.source_sha }}
-          BASE_SHA: ${{ inputs.base_sha }}
         run: |
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
-          [[ -z "$BASE_SHA" || "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ -z "$CI_BASE_SHA" || "$CI_BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
 
-      - name: Check private source access
+      - name: Fetch only the requested history
         env:
           GH_TOKEN: ${{ secrets.SOP_PLUS_GH }}
-          SOURCE_SHA: ${{ inputs.source_sha }}
-        run: gh api "repos/weavertech-group/sop-plus/commits/$SOURCE_SHA" --silent
-
-      - name: Check registry access
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          export DOCKER_CONFIG
-          DOCKER_CONFIG="$(mktemp -d)"
-          trap 'rm -rf "$DOCKER_CONFIG"' EXIT
-          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker pull ghcr.io/weavertech-group/sop-plus-ci-runtime@sha256:66ca907b0295a1aad16b6bb779ea16d2937ad524e8d00e966996096b6afbf4ab >/dev/null
+          git init -q
+          git remote add origin https://github.com/weavertech-group/sop-plus.git
+          refs=("$SOURCE_SHA")
+          if [[ -n "$CI_BASE_SHA" ]]; then refs+=("$CI_BASE_SHA"); fi
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch -q --no-tags origin "${refs[@]}" >/dev/null 2>&1
+          git checkout -q --detach "$SOURCE_SHA" >/dev/null 2>&1
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "22"
+          package-manager-cache: false
+
+      - name: Prepare
+        id: prepare
+        run: |
+          corepack enable
+          bash scripts/ci-hosted.sh prepare >/dev/null 2>&1
+
+      # Never publish source output, dependency caches, reports or traces.
+      - name: Browser runtime
+        run: bash scripts/ci-hosted.sh runtime >/dev/null 2>&1
+
+      - name: Static checks and builds
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: bash scripts/ci-hosted.sh static >/dev/null 2>&1
+
+      - name: Vitest and PostgreSQL
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        env:
+          HOST_DATABASE: postgresql://sop_plus_ci:disposable-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}
+        run: bash scripts/ci-hosted.sh vitest >/dev/null 2>&1
+
+      - name: Go and Python
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: bash scripts/ci-hosted.sh polyglot >/dev/null 2>&1
+
+      - name: Browser groups
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        env:
+          SERVICE_NETWORK: ${{ job.services.postgres.network }}
+        run: bash scripts/ci-hosted.sh browser >/dev/null 2>&1
+
+      - name: Verify clean checkout
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: bash scripts/ci-hosted.sh verify >/dev/null 2>&1
