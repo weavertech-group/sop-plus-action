@@ -34,6 +34,7 @@ jobs:
         ports:
           - 5432
         options: >-
+          --log-driver none
           --health-cmd "pg_isready -U sop_plus_ci -d sop_plus_ci"
           --health-interval 5s
           --health-timeout 5s
