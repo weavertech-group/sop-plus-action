@@ -1,0 +1,51 @@
+name: Publish SOP Plus status
+
+# A separate run survives cancellation of Tests, including cancellation while queued.
+on:
+  workflow_run:
+    workflows: [Tests]
+    branches: [main]
+    types: [in_progress, completed]
+
+permissions:
+  actions: read
+
+concurrency:
+  group: status-${{ github.event.workflow_run.inputs.head_sha || github.event.workflow_run.inputs.source_sha || github.event.workflow_run.display_title }}
+
+jobs:
+  publish:
+    if: github.event.workflow_run.event == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Read current attempt and conclusion
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" > "$RUNNER_TEMP/run.json"
+      - name: Set CI Gate on the source commit
+        env:
+          GH_TOKEN: ${{ secrets.SOP_PLUS_GH }}
+        run: |
+          set -euo pipefail
+          run="$RUNNER_TEMP/run.json"
+          sha=$(jq -er '.display_title | capture("^Tests (?<sha>[0-9a-f]{40}) from [0-9a-f]{40}$").sha' "$run")
+          url=$(jq -er .html_url "$run")
+          case "$(jq -r '.conclusion // "pending"' "$run")" in
+            success) state=success ;;
+            failure) state=failure ;;
+            pending) state=pending ;;
+            *) state=error ;;
+          esac
+          # GitHub can emit in_progress again as downstream jobs start.
+          # Ignore duplicates and late cancellations of superseded runs.
+          previous=$(gh api "repos/weavertech-group/sop-plus/commits/$sha/status" \
+            --jq '[.statuses[] | select(.context == "CI Gate")][0] | [.state, .target_url] | @tsv')
+          read -r last_state last_url <<< "$previous"
+          if [[ "$last_url" == "$url" && "$last_state" == "$state" ]]; then exit 0; fi
+          id=$(jq -r .id "$run")
+          if [[ "$last_url" =~ /actions/runs/([0-9]+) ]] && (( BASH_REMATCH[1] > id )); then exit 0; fi
+          gh api --method POST "repos/weavertech-group/sop-plus/statuses/$sha" \
+            -f context='CI Gate' -f state="$state" -f target_url="$url" \
+            -f "description=SOP Plus tests: $state" --jq '[.state,.target_url]'

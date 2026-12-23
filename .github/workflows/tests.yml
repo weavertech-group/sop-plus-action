@@ -1,11 +1,14 @@
 name: Tests
-run-name: Tests ${{ inputs.source_sha }}
+run-name: Tests ${{ inputs.head_sha || inputs.source_sha }} from ${{ inputs.source_sha }}
 
 on:
   workflow_dispatch:
     inputs:
       source_sha:
         required: true
+        type: string
+      head_sha:
+        description: PR head receiving the result for a merge revision
         type: string
       base_sha:
         type: string
@@ -51,11 +54,13 @@ jobs:
       LANG: C.UTF-8
       LC_ALL: C.UTF-8
       SOURCE_SHA: ${{ inputs.source_sha }}
+      HEAD_SHA: ${{ inputs.head_sha || inputs.source_sha }}
       CI_BASE_SHA: ${{ inputs.base_sha }}
     steps:
       - name: Validate revision
         run: |
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
           [[ -z "$CI_BASE_SHA" || "$CI_BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
 
       - name: Fetch only the requested history
@@ -69,6 +74,9 @@ jobs:
           git -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch -q --no-tags origin "${refs[@]}" >/dev/null 2>&1
           git checkout -q --detach "$SOURCE_SHA" >/dev/null 2>&1
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          if [[ "$HEAD_SHA" != "$SOURCE_SHA" ]]; then
+            test "$(git show -s --format=%P HEAD)" = "$CI_BASE_SHA $HEAD_SHA"
+          fi
 
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
