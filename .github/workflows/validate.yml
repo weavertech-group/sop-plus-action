@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - ".github/workflows/**"
+      - "tests/**"
 
 permissions:
   contents: read
@@ -17,11 +18,53 @@ jobs:
         with:
           persist-credentials: false
       - name: Check workflow syntax and shell commands
+        background: true
         shell: bash
         run: |
-          archive=actionlint_1.7.9_linux_amd64.tar.gz
+          # This distribution validates native parallel steps and their commands.
+          archive=actionlint_1.17.1_linux_amd64.tar.gz
           curl --fail --silent --show-error --location --output "$RUNNER_TEMP/$archive" \
-            "https://github.com/rhysd/actionlint/releases/download/v1.7.9/$archive"
-          echo "233b280d05e100837f4af1433c7b40a5dcb306e3aa68fb4f17f8a7f45a7df7b4  $RUNNER_TEMP/$archive" | sha256sum --check
+            "https://github.com/kjanat/actionlint/releases/download/v1.17.1/$archive"
+          echo "6bfe0f49f0e108b9b23732baf7de63bfa4d89174fa40f9cb98feb9676df3318f  $RUNNER_TEMP/$archive" | sha256sum --check
           tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" actionlint
           "$RUNNER_TEMP/actionlint"
+      - parallel:
+          - name: Test host checks, resource selection and failure handling
+            run: /usr/bin/python3 -B -m unittest discover -s tests -p 'host_test.py' -v
+          - name: Test browser setup, isolation and cleanup
+            run: /usr/bin/python3 -B -m unittest discover -s tests -p 'browser_test.py' -v
+      - wait-all:
+
+  services:
+    name: Check optional PostgreSQL service (${{ matrix.database }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    strategy:
+      matrix:
+        database: [true, false]
+    services:
+      postgres:
+        image: ${{ matrix.database && 'pgvector/pgvector:pg17' || '' }}
+        env:
+          POSTGRES_PASSWORD: disposable-ci-only
+        ports:
+          - 5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - name: Check service availability and network
+        env:
+          ENABLED: ${{ matrix.database }}
+          PGPORT: ${{ job.services.postgres.ports['5432'] }}
+          PGPASSWORD: disposable-ci-only
+          NETWORK: ${{ job.services.postgres.network || 'none' }}
+        run: |
+          if [[ "$ENABLED" == true ]]; then
+            [[ -n "$PGPORT" && "$NETWORK" != none ]]
+            psql -h 127.0.0.1 -U postgres -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION vector'
+          else
+            [[ -z "$PGPORT" && "$NETWORK" == none ]]
+          fi
