@@ -16,7 +16,8 @@ on:
         required: true
         type: string
 
-permissions: {}
+permissions:
+  packages: read
 
 concurrency:
   group: tests-${{ inputs.group }}
@@ -78,6 +79,25 @@ jobs:
             test "$(git show -s --format=%P HEAD)" = "$CI_BASE_SHA $HEAD_SHA"
           fi
 
+      # No candidate code has run yet. Requests without a PR base always need
+      # browser tools. PRs plan first and never receive registry credentials.
+      - name: Prefetch pinned tools for full runs
+        if: matrix.job == 'browser' && inputs.base_sha == ''
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          if ! git cat-file -e HEAD:selfhost/ci-runtime.json 2>/dev/null; then exit 0; fi
+          digest=$(git show HEAD:selfhost/ci-runtime.json | jq -er '.digest' 2>/dev/null)
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          config=$(mktemp -d)
+          trap 'rm -rf -- "$config"' EXIT
+          if printf '%s' "$GHCR_TOKEN" | docker --config "$config" login ghcr.io --username "$GITHUB_ACTOR" --password-stdin >/dev/null 2>&1 &&
+             timeout 90 docker --config "$config" pull "ghcr.io/weavertech-group/sop-plus-ci-runtime@$digest" >/dev/null 2>&1; then
+            echo 'Pinned runtime available locally.'
+          else
+            echo 'Building the pinned runtime from source on this runner.'
+          fi
+
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: "22"
@@ -101,21 +121,22 @@ jobs:
         if: matrix.job == 'browser'
         run: bash scripts/ci-hosted.sh runtime >/dev/null 2>&1
 
-      - name: Static checks and builds
-        if: ${{ !cancelled() && matrix.job == 'host' && steps.tools.outcome == 'success' }}
-        run: bash scripts/ci-hosted.sh static >/dev/null 2>&1
-
-      - name: Vitest and PostgreSQL
+      - name: Host checks
         if: ${{ !cancelled() && matrix.job == 'host' && steps.tools.outcome == 'success' }}
         env:
           HOST_DATABASE: postgresql://sop_plus_ci:disposable-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}
-        run: bash scripts/ci-hosted.sh vitest >/dev/null 2>&1
+        run: |
+          if [[ -f scripts/ci-host-parallel.sh ]]; then
+            exec bash scripts/ci-host-parallel.sh >/dev/null 2>&1
+          fi
+          # Earlier candidates still expose the three standalone stages.
+          status=0
+          for stage in static vitest polyglot; do
+            bash scripts/ci-hosted.sh "$stage" >/dev/null 2>&1 || status=$?
+          done
+          exit "$status"
 
-      - name: Go and Python
-        if: ${{ !cancelled() && matrix.job == 'host' && steps.tools.outcome == 'success' }}
-        run: bash scripts/ci-hosted.sh polyglot >/dev/null 2>&1
-
-      - name: Browser groups
+      - name: Browser suites
         if: matrix.job == 'browser'
         env:
           SERVICE_NETWORK: ${{ job.services.postgres.network }}
