@@ -12,136 +12,507 @@ on:
         type: string
       base_sha:
         type: string
+      plan:
+        description: Optional resource requirements for the exact PR merge revision
+        type: string
       group:
         required: true
         type: string
 
-permissions:
-  packages: read
+permissions: {}
 
 concurrency:
   group: tests-${{ inputs.group }}
   cancel-in-progress: true
 
+defaults:
+  run:
+    shell: bash
+
+env:
+  LANG: C.UTF-8
+  LC_ALL: C.UTF-8
+  SOURCE_SHA: ${{ inputs.source_sha }}
+  HEAD_SHA: ${{ inputs.head_sha || inputs.source_sha }}
+  CI_BASE_SHA: ${{ inputs.base_sha }}
+  SOP_PLUS_CI_PLAN: ${{ github.workspace }}/.runtime/ci-plan.json
+
 jobs:
-  checks:
-    name: ${{ matrix.job }}
-    strategy:
-      fail-fast: false
-      matrix:
-        job: [host, browser]
+  host:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 180
+    env:
+      SOP_PLUS_TEST_PGVECTOR: "1"
+      SOP_PLUS_TEST_DATABASE_URL: ""
     services:
       postgres:
-        image: pgvector/pgvector:pg17
-        env:
+        image: ${{ (inputs.plan == '' || fromJSON(inputs.plan).hostPostgres) && 'pgvector/pgvector:pg17' || '' }}
+        env: &postgres
           POSTGRES_USER: sop_plus_ci
           POSTGRES_PASSWORD: disposable-ci-only
           POSTGRES_DB: sop_plus_ci
         ports:
           - 5432
-        options: >-
-          --log-driver none
+        options: &health >-
           --health-cmd "pg_isready -U sop_plus_ci -d sop_plus_ci"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 12
-    defaults:
-      run:
-        shell: bash
-    env:
-      LANG: C.UTF-8
-      LC_ALL: C.UTF-8
-      SOURCE_SHA: ${{ inputs.source_sha }}
-      HEAD_SHA: ${{ inputs.head_sha || inputs.source_sha }}
-      CI_BASE_SHA: ${{ inputs.base_sha }}
     steps:
-      - name: Validate revision
+      - &validate
+        name: Validate revision
         run: |
-          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
-          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
           [[ -z "$CI_BASE_SHA" || "$CI_BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
 
-      - name: Fetch only the requested history
-        env:
-          GH_TOKEN: ${{ secrets.SOP_PLUS_GH }}
+      - &checkout
+        name: Check out the candidate and its parents
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: weavertech-group/sop-plus
+          ref: ${{ inputs.source_sha }}
+          fetch-depth: 2
+          token: ${{ secrets.SOP_PLUS_GH }}
+          persist-credentials: false
+
+      - &candidate
+        name: Verify exact candidate and isolate configuration
+        id: candidate
         run: |
-          git init -q
-          git remote add origin https://github.com/weavertech-group/sop-plus.git
-          refs=("$SOURCE_SHA")
-          if [[ -n "$CI_BASE_SHA" ]]; then refs+=("$CI_BASE_SHA"); fi
-          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch -q --no-tags origin "${refs[@]}" >/dev/null 2>&1
-          git checkout -q --detach "$SOURCE_SHA" >/dev/null 2>&1
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-          if [[ "$HEAD_SHA" != "$SOURCE_SHA" ]]; then
+          if [[ -n "$CI_BASE_SHA" ]]; then
             test "$(git show -s --format=%P HEAD)" = "$CI_BASE_SHA $HEAD_SHA"
+          else
+            test "$HEAD_SHA" = "$SOURCE_SHA"
+          fi
+          git diff --exit-code --name-status HEAD
+          test ! -L .env
+          : > .env
+
+      - &node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "22"
+          package-manager-cache: false
+
+      - &pnpm
+        if: inputs.plan == '' || !fromJSON(inputs.plan).lightweight
+        uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5
+        with:
+          cache: false
+
+      - name: Check for committed local artifacts
+        run: node scripts/scan-git-artifacts.mjs
+
+      - &install
+        name: Install locked dependencies
+        if: inputs.plan == '' || !fromJSON(inputs.plan).lightweight
+        timeout-minutes: 8
+        run: pnpm install --frozen-lockfile
+
+      - &compute
+        name: Select checks from the exact checkout
+        run: node scripts/ci-plan.mjs --out "$SOP_PLUS_CI_PLAN"
+
+      # Dispatch may reserve fewer resources, but it can never select tests.
+      # The host checks all four switches, even when the browser job is skipped.
+      - &selection
+        name: Validate resource requirements against the local selection
+        id: selection
+        if: inputs.plan != ''
+        run: |
+          jq -en --slurpfile selected "$SOP_PLUS_CI_PLAN" --slurpfile event "$GITHUB_EVENT_PATH" '
+            ($event[0].inputs.plan | fromjson) as $request |
+            $selected[0] |
+            if (env.CI_BASE_SHA != "" and
+                ([.lightweight, .hostPostgres, .browserPostgres] | all(type == "boolean")) and
+                (.browser.activeSuites | type == "array") and
+                ((.browser.mode != "none") == (.browser.activeSuites | length > 0)) and
+                $request == {
+                  source: env.SOURCE_SHA, base: env.CI_BASE_SHA, head: env.HEAD_SHA,
+                  lightweight, hostPostgres, browserPostgres, browser: (.browser.mode != "none")
+                })
+            then $request else error("Resource requirements do not match this merge revision") end
+          '
+
+      - name: Plan host checks
+        id: plan
+        run: |
+          jq -er '"media=\(.needsHostMediaTools)", "go=\(.checks.workbuddyWindows)"' "$SOP_PLUS_CI_PLAN" >> "$GITHUB_OUTPUT"
+
+      - name: Install document and media tools
+        if: steps.plan.outputs.media == 'true'
+        timeout-minutes: 8
+        run: |
+          packages=(python3 ffmpeg poppler-utils libreoffice-writer libreoffice-calc libreoffice-impress)
+          installed=$(dpkg-query -W -f='${db:Status-Status}\n' "${packages[@]}" | grep -cx installed || true)
+          if [[ "$installed" != "${#packages[@]}" ]]; then
+            sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 update
+            sudo env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=2 -o DPkg::Lock::Timeout=120 \
+              install --yes --no-install-recommends "${packages[@]}"
           fi
 
-      # No candidate code has run yet. Requests without a PR base always need
-      # browser tools. PRs plan first and never receive registry credentials.
+      - name: Set up Go for WorkBuddy
+        if: steps.plan.outputs.go == 'true'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: integrations/workbuddy/yanwai/local/windows/go.mod
+          cache: false
+
+      # Only publish switches after setup succeeds. File lists stay in the plan.
+      - name: Select host steps
+        id: checks
+        run: |
+          jq -er '
+            [.vitest | .unit, .postgres, .archive, .perf] as $projects |
+            if all($projects[]; type == "array")
+            then . else error("Incomplete Vitest project selection") end |
+            . as $plan | .checks |
+            if (.pythonDirs - ["tests", "scripts/historical-archive", "integrations/workbuddy/yanwai"]) != []
+            then error("Unknown Python test directory") else . end |
+            del(.eslintFiles, .pythonDirs) + {
+              buildClient: (.buildClient and (.buildE2eClient | not)),
+              buildProcessor: (.buildProcessor and ($plan.vitest.unit | index("tests/processor-bundle-runtime.test.ts") == null)),
+              python: (.pythonDirs | index("tests") != null),
+              archivePython: (.pythonDirs | index("scripts/historical-archive") != null),
+              workbuddyPython: (.pythonDirs | index("integrations/workbuddy/yanwai") != null),
+              reports: any($projects[]; length > 0),
+              unit: ($plan.vitest.unit | length > 0),
+              postgres: ($plan.vitest.postgres | length > 0),
+              archive: ($plan.vitest.archive | length > 0),
+              perf: ($plan.vitest.perf | length > 0)
+            } | to_entries[] | "\(.key)=\(.value)"
+          ' "$SOP_PLUS_CI_PLAN" >> "$GITHUB_OUTPUT"
+
+      - parallel:
+          - name: TypeScript
+            if: steps.checks.outputs.typecheck == 'true'
+            run: pnpm run typecheck
+
+          - name: Vitest unit
+            if: steps.checks.outputs.unit == 'true'
+            run: pnpm exec vitest run --project=unit --maxWorkers=3 --reporter=default --reporter=json --outputFile.json=.runtime/vitest-report-unit.json
+
+          - name: WorkBuddy Go tests
+            if: steps.checks.outputs.workbuddyWindows == 'true'
+            working-directory: &windows integrations/workbuddy/yanwai/local/windows
+            env: &go
+              GOMAXPROCS: "1"
+            run: go test -mod=readonly ./...
+
+          - name: Python tests
+            if: steps.checks.outputs.python == 'true'
+            run: python3 -B -m unittest discover -s tests -p 'test_*.py'
+
+          - name: Python archive tests
+            if: steps.checks.outputs.archivePython == 'true'
+            run: python3 -B -m unittest discover -s scripts/historical-archive -p 'test_*.py'
+
+          - name: WorkBuddy packaging
+            if: steps.checks.outputs.workbuddyPython == 'true'
+            run: python3 -B -m unittest discover -s integrations/workbuddy/yanwai -p test_build.py
+
+          - name: Check Weaver AI
+            if: steps.checks.outputs.weaverAi == 'true'
+            run: pnpm run check:ai
+
+      # Overlap the database suite with independent checks on this same runner.
+      # A failed check still fails the job and leaves the other diagnostics available.
+      - name: Vitest PostgreSQL
+        if: ${{ !cancelled() && steps.checks.outputs.postgres == 'true' }}
+        background: true
+        env: &database
+          SOP_PLUS_TEST_DATABASE_URL: postgresql://sop_plus_ci:disposable-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/sop_plus_ci
+        run: pnpm exec vitest run --project=postgres --maxWorkers=4 --reporter=default --reporter=json --outputFile.json=.runtime/vitest-report-postgres.json
+
+      - name: WorkBuddy Go vet
+        if: &go-selected ${{ !cancelled() && steps.checks.outputs.workbuddyWindows == 'true' }}
+        working-directory: *windows
+        env: *go
+        run: go vet -mod=readonly ./...
+
+      - name: Compile Windows tests for AMD64
+        if: *go-selected
+        background: true
+        working-directory: *windows
+        env: *go
+        run: GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go test -mod=readonly -c -o "$RUNNER_TEMP/amd64.test.exe" ./...
+
+      - name: ESLint source
+        if: ${{ !cancelled() && steps.checks.outputs.eslintMode == 'all' }}
+        run: pnpm exec eslint . --ignore-pattern 'src/components/**' --ignore-pattern 'src/routes/**'
+
+      - name: ESLint affected files
+        if: ${{ !cancelled() && steps.checks.outputs.eslintMode == 'files' }}
+        run: jq -j '.checks.eslintFiles[] | ., "\u0000"' "$SOP_PLUS_CI_PLAN" | xargs -0 -r pnpm exec eslint --
+
+      - name: Compile Windows tests for ARM64
+        if: *go-selected
+        background: true
+        working-directory: *windows
+        env: *go
+        run: GOOS=windows GOARCH=arm64 CGO_ENABLED=0 go test -mod=readonly -c -o "$RUNNER_TEMP/arm64.test.exe" ./...
+
+      - name: Check plugin metadata
+        if: ${{ !cancelled() && steps.checks.outputs.pluginsCheck == 'true' }}
+        run: pnpm run plugins:check
+
+      - name: Install Codex CLI
+        id: codex
+        if: ${{ !cancelled() && steps.checks.outputs.pluginsInstall == 'true' }}
+        run: npm install --prefix "$RUNNER_TEMP/ci-plugin" --no-save @openai/codex@latest
+
+      - name: Verify native plugin installation
+        if: ${{ !cancelled() && steps.codex.outcome == 'success' }}
+        env:
+          CODEX_HOME: ${{ runner.temp }}/ci-plugin/codex
+        run: |
+          mkdir -p "$CODEX_HOME"
+          PATH="$RUNNER_TEMP/ci-plugin/node_modules/.bin:$PATH" pnpm run plugins:refresh
+
+      - name: Check documentation
+        if: ${{ !cancelled() && steps.checks.outputs.docsCheck == 'true' }}
+        run: node scripts/check-docs.mjs
+
+      - name: Verify office attachments
+        if: ${{ !cancelled() && steps.checks.outputs.officeAttachments == 'true' }}
+        run: pnpm exec tsx selfhost/verify-office-attachments.ts
+
+      - name: Build client
+        if: ${{ !cancelled() && steps.checks.outputs.buildClient == 'true' }}
+        run: pnpm run build
+
+      - name: Build Processor
+        if: ${{ !cancelled() && steps.checks.outputs.buildProcessor == 'true' }}
+        run: pnpm run build:processor
+
+      - name: ESLint components and routes
+        if: &design ${{ !cancelled() && steps.checks.outputs.design == 'true' }}
+        run: pnpm exec eslint src/components src/routes
+
+      - name: Check design tokens
+        if: *design
+        run: pnpm run design:check
+
+      - name: Stylelint
+        if: *design
+        run: pnpm run lint:css
+
+      - name: Vitest UI authoring
+        if: *design
+        run: pnpm exec vitest run --project=design tests/ui-authoring.test.ts
+
+      - wait-all:
+
+      - name: Vitest archive
+        if: ${{ !cancelled() && steps.checks.outputs.archive == 'true' }}
+        env: *database
+        run: pnpm exec vitest run --project=archive --maxWorkers=4 --reporter=default --reporter=json --outputFile.json=.runtime/vitest-report-archive.json
+
+      - name: Vitest performance
+        if: ${{ !cancelled() && steps.checks.outputs.perf == 'true' }}
+        env: *database
+        run: pnpm exec vitest run --project=perf --maxWorkers=1 --reporter=default --reporter=json --outputFile.json=.runtime/vitest-report-perf.json
+
+      - name: Merge Vitest results including failures
+        id: reports
+        if: ${{ !cancelled() && steps.checks.outputs.reports == 'true' }}
+        run: >-
+          jq -s '{testResults: map(.testResults[])}' .runtime/vitest-report-*.json
+          > .runtime/vitest-report.json
+
+      - name: Verify PostgreSQL operations
+        if: ${{ !cancelled() && steps.checks.outputs.operationsPostgres == 'true' }}
+        env:
+          SOP_PLUS_OPERATIONS_VERIFY_DISPOSABLE: "1"
+          SOP_PLUS_OBJECT_STORE: filesystem
+          SOP_PLUS_OFFICE_EDITOR: disabled
+          SOP_PLUS_OPERATIONS_DATABASE_URL: postgresql://sop_plus_ci:disposable-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/sop_plus_ci
+        run: pnpm run verify:operations-postgres
+
+      - &verify
+        name: Verify clean checkout
+        id: verify
+        if: ${{ !cancelled() && steps.candidate.outcome == 'success' }}
+        run: |
+          changes=$(git status --short --untracked-files=all)
+          if [[ -n "$changes" ]]; then
+            printf 'Checks modified the checkout:\n%s\n' "$changes" >&2
+            exit 1
+          fi
+
+  browser:
+    if: github.ref == 'refs/heads/main' && (inputs.plan == '' || fromJSON(inputs.plan).browser)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      packages: read
+    services:
+      postgres:
+        image: ${{ (inputs.plan == '' || fromJSON(inputs.plan).browserPostgres) && 'pgvector/pgvector:pg17' || '' }}
+        env: *postgres
+        options: *health
+    env:
+      BROWSER_CONTAINER: sop-plus-ci-browser-${{ github.repository_id }}-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - *validate
+      - *checkout
+      - *candidate
+
+      # Drop registry credentials before any candidate command runs.
       - name: Prefetch pinned tools for full runs
-        if: matrix.job == 'browser' && inputs.base_sha == ''
+        if: inputs.base_sha == ''
         env:
           GHCR_TOKEN: ${{ github.token }}
         run: |
-          if ! git cat-file -e HEAD:selfhost/ci-runtime.json 2>/dev/null; then exit 0; fi
-          digest=$(git show HEAD:selfhost/ci-runtime.json | jq -er '.digest' 2>/dev/null)
+          if [[ -z "$(git ls-tree --name-only HEAD -- selfhost/ci-runtime.json)" ]]; then
+            echo 'This revision has no pinned runtime.'
+            exit 0
+          fi
+          digest=$(git show HEAD:selfhost/ci-runtime.json | jq -er '.digest')
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           config=$(mktemp -d)
           trap 'rm -rf -- "$config"' EXIT
-          if printf '%s' "$GHCR_TOKEN" | docker --config "$config" login ghcr.io --username "$GITHUB_ACTOR" --password-stdin >/dev/null 2>&1 &&
-             timeout 90 docker --config "$config" pull "ghcr.io/weavertech-group/sop-plus-ci-runtime@$digest" >/dev/null 2>&1; then
+          if printf '%s' "$GHCR_TOKEN" | docker --config "$config" login ghcr.io --username "$GITHUB_ACTOR" --password-stdin &&
+             timeout 90 docker --config "$config" pull "ghcr.io/weavertech-group/sop-plus-ci-runtime@$digest"; then
             echo 'Pinned runtime available locally.'
           else
             echo 'Building the pinned runtime from source on this runner.'
           fi
 
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version: "22"
-          package-manager-cache: false
+      - *node
+      - *pnpm
+      - *install
+      - *compute
+      - *selection
 
-      - name: Install locked dependencies and plan checks
-        timeout-minutes: 8
-        id: prepare
+      - name: Plan browser checks
+        id: plan
         run: |
-          corepack enable
-          bash scripts/ci-hosted.sh prepare >/dev/null 2>&1
+          # Earlier plans lack tool metadata. Use their own full recipe and
+          # both client modes when requested, never an unverified cached image.
+          jq -er --arg version "$(jq -er '.devDependencies["@playwright/test"]' package.json)" '
+            . as $p | .browser |
+            (.tools // {
+              runtime: (if .mode == "none" then "none" else (.runtime // "full") end),
+              recipe: "selfhost/Dockerfile.ci", playwright: $version,
+              verifyChromium: ($p.changedFiles | index("selfhost/Dockerfile.ci-chromium") != null),
+              clientModes: (if $p.checks.buildE2eClient then ((.clientModes // ["auth","noauth"]) | join(",")) else "none" end)
+            }) + {grouped: (.activeSuites | type == "object")}
+            | to_entries[] | "\(.key)=\(.value)"
+          ' "$SOP_PLUS_CI_PLAN" >> "$GITHUB_OUTPUT"
 
-      - name: Install document and media tools
-        if: matrix.job == 'host'
-        id: tools
-        timeout-minutes: 8
-        run: bash scripts/ci-hosted.sh tools >/dev/null 2>&1
+      - parallel:
+          - name: Prepare browser image
+            id: image
+            if: steps.plan.outputs.runtime != 'none'
+            env:
+              PINNED: ${{ steps.plan.outputs.pinned }}
+              RECIPE: ${{ steps.plan.outputs.recipe }}
+              PLAYWRIGHT_VERSION: ${{ steps.plan.outputs.playwright }}
+            run: |
+              if [[ -n "$PINNED" ]] && image=$(docker image inspect --format '{{.Id}}' "ghcr.io/weavertech-group/sop-plus-ci-runtime@$PINNED"); then
+                echo "$image" > .runtime/browser-image
+                echo "Browser runtime — prebuilt" >> "$GITHUB_STEP_SUMMARY"
+              else
+                docker build --iidfile .runtime/browser-image --build-arg "PLAYWRIGHT_VERSION=$PLAYWRIGHT_VERSION" - < "$RECIPE"
+                echo "Browser runtime — local build" >> "$GITHUB_STEP_SUMMARY"
+              fi
+              [[ "$(cat .runtime/browser-image)" =~ ^sha256:[0-9a-f]{64}$ ]]
 
-      # Never publish source output, dependency caches, reports or traces.
-      - name: Browser runtime and client fixtures
-        if: matrix.job == 'browser'
-        run: bash scripts/ci-hosted.sh runtime >/dev/null 2>&1
+          - name: Build Playwright clients and fixtures
+            id: clients
+            if: steps.plan.outputs.clientModes != 'none'
+            env:
+              MODES: ${{ steps.plan.outputs.clientModes }}
+            run: |
+              case "$MODES" in
+                auth,noauth) node scripts/build-e2e-client.mjs --force ;;
+                auth|noauth) node scripts/build-e2e-client.mjs --force "--$MODES-only" ;;
+                *) exit 2 ;;
+              esac
 
-      - name: Host checks
-        if: ${{ !cancelled() && matrix.job == 'host' && steps.tools.outcome == 'success' }}
-        env:
-          HOST_DATABASE: postgresql://sop_plus_ci:disposable-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}
+          - name: Build and test the changed Chromium recipe
+            id: chromium
+            if: steps.plan.outputs.verifyChromium == 'true'
+            env:
+              PLAYWRIGHT_VERSION: ${{ steps.plan.outputs.playwright }}
+            run: |
+              docker build --iidfile .runtime/chromium-proof-id --build-arg "PLAYWRIGHT_VERSION=$PLAYWRIGHT_VERSION" - < selfhost/Dockerfile.ci-chromium
+              docker run --rm --network none --shm-size=1g --user "$(id -u):$(id -g)" --env HOME=/tmp \
+                --volume "$PWD:/workspace:ro" --workdir /workspace "$(cat .runtime/chromium-proof-id)" \
+                node --input-type=module -e '
+                  import { chromium } from "@playwright/test";
+                  if (process.versions.node.split(".")[0] !== "22") throw Error("Expected Node 22");
+                  const browser = await chromium.launch();
+                  try {
+                    const page = await browser.newPage();
+                    await page.setContent("<title>Chromium</title>");
+                    if (await page.title() !== "Chromium") throw Error("Failed to render");
+                  } finally { await browser.close(); }
+                '
+
+      - name: Verify Chromium and document conversions
+        id: smoke
+        if: steps.plan.outputs.runtime == 'full'
         run: |
-          if [[ -f scripts/ci-host-parallel.sh ]]; then
-            exec bash scripts/ci-host-parallel.sh >/dev/null 2>&1
-          fi
-          # Earlier candidates still expose the three standalone stages.
-          status=0
-          for stage in static vitest polyglot; do
-            bash scripts/ci-hosted.sh "$stage" >/dev/null 2>&1 || status=$?
-          done
-          exit "$status"
+          docker run --rm --shm-size=1g -v "$PWD/scripts/verify-ci-runtime.sh:/tmp/verify-ci-runtime.sh:ro" \
+            "$(cat .runtime/browser-image)" bash /tmp/verify-ci-runtime.sh
+
+      - name: Prepare isolated browser volume
+        id: volume
+        if: steps.plan.outputs.runtime != 'none'
+        run: |
+          docker volume create "$BROWSER_CONTAINER-runtime"
+          docker run --rm --user 0:0 --mount "type=volume,source=$BROWSER_CONTAINER-runtime,target=/runtime" \
+            "$(cat .runtime/browser-image)" chown "$(id -u):$(id -g)" /runtime
 
       - name: Browser suites
-        if: matrix.job == 'browser'
+        id: suites
+        if: steps.plan.outputs.runtime != 'none'
         env:
-          SERVICE_NETWORK: ${{ job.services.postgres.network }}
-        run: bash scripts/ci-hosted.sh browser >/dev/null 2>&1
+          RUNTIME: ${{ steps.plan.outputs.runtime }}
+          GROUPED: ${{ steps.plan.outputs.grouped }}
+          SERVICE_NETWORK: ${{ job.services.postgres.network || 'none' }}
+          SOP_PLUS_OPERATIONS_DATABASE_URL: postgresql://sop_plus_ci:disposable-ci-only@postgres:5432/sop_plus_ci
+        run: |
+          database=()
+          if [[ "$RUNTIME" == full && "$SERVICE_NETWORK" != none ]]; then database=(--env SOP_PLUS_OPERATIONS_DATABASE_URL); fi
+          command=(node scripts/ci-browser-groups.mjs)
+          if [[ "$GROUPED" == true ]]; then
+            command=(bash -ec "status=0
+              node scripts/ci-browser-groups.mjs a || status=\$?
+              node scripts/ci-browser-groups.mjs b || status=\$?
+              exit \$status")
+          fi
+          docker run --rm --name "$BROWSER_CONTAINER" --user "$(id -u):$(id -g)" --env HOME=/tmp \
+            --network "$SERVICE_NETWORK" --shm-size=1g --volume "$PWD:/workspace:rw" --workdir /workspace \
+            --mount "type=volume,source=$BROWSER_CONTAINER-runtime,target=/runtime" \
+            --env CI=true --env LANG=C.UTF-8 --env LC_ALL=C.UTF-8 \
+            --env SOP_PLUS_OPERATIONS_VERIFY_DISPOSABLE=1 --env SOP_PLUS_OBJECT_STORE=filesystem \
+            --env SOP_PLUS_CI_RUNTIME_ROOT=/runtime --env SOP_PLUS_CI_PLAN=/workspace/.runtime/ci-plan.json \
+            --env SOP_PLUS_OFFICE_EDITOR=disabled "${database[@]}" \
+            "$(cat .runtime/browser-image)" "${command[@]}"
 
-      - name: Verify clean checkout
-        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
-        run: bash scripts/ci-hosted.sh verify >/dev/null 2>&1
+      - name: Record suite timings
+        if: ${{ !cancelled() && (steps.suites.outcome == 'success' || steps.suites.outcome == 'failure') }}
+        run: |
+          if [[ -f .runtime/ci-browser-timings.json ]]; then
+            jq -r 'to_entries[] | "Browser \(.key) — \(.value)s  "' .runtime/ci-browser-timings.json >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Remove owned browser resources
+        id: cleanup
+        if: ${{ always() && steps.volume.outcome != 'skipped' && steps.volume.outcome != '' }}
+        timeout-minutes: 2
+        run: |
+          [[ "$BROWSER_CONTAINER" =~ ^sop-plus-ci-browser-[1-9][0-9]*-[1-9][0-9]*-[1-9][0-9]*$ ]]
+          id=$(docker ps -aq --no-trunc --filter "name=^/${BROWSER_CONTAINER}$")
+          if [[ -n "$id" ]]; then
+            [[ "$id" =~ ^[a-f0-9]{64}$ ]]
+            docker rm -f "$id"
+          fi
+          docker volume rm "$BROWSER_CONTAINER-runtime"
+
+      - *verify
