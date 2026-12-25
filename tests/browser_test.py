@@ -1,5 +1,6 @@
 """Exercise browser workflow commands with synthetic Docker and Node CLIs."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -25,7 +26,9 @@ if Path(sys.argv[0]).name == "node":
     args.insert(0, "node")
 with open("calls", "a") as log:
     print(json.dumps(args), file=log)
-if os.getenv("FAIL") in (args[0], args[-1]):
+if "--config" in args:
+    Path(args[args.index("--config") + 1], "config.json").write_text("test-only")
+if os.getenv("FAIL") in (args[0], args[-1]) or (os.getenv("FAIL") == "pull" and "pull" in args):
     print("observed value")
     print("expected value", file=sys.stderr)
     sys.exit(42)
@@ -35,7 +38,8 @@ if args[:2] == ["image", "inspect"]:
     print(os.environ["CACHE"])
 elif args[0] == "build":
     assert sys.stdin.read() == "FROM fixture\n"
-    Path(args[args.index("--iidfile") + 1]).write_text("sha256:" + "b" * 64)
+    if "--iidfile" in args:
+        Path(args[args.index("--iidfile") + 1]).write_text("sha256:" + "b" * 64)
 elif args[0] == "ps" and os.getenv("LEFTOVER"):
     print(os.environ["LEFTOVER"])
 elif args[0] == "run" and os.getenv("GROUPED") == "true":
@@ -76,6 +80,8 @@ class BrowserSteps(unittest.TestCase):
             env={
                 "PATH": f"{self.root}:{os.environ['PATH']}",
                 "GITHUB_STEP_SUMMARY": str(self.root / "summary"),
+                "GITHUB_ACTOR": "ci", "GHCR_TOKEN": "test-only", "GITHUB_OUTPUT": str(self.root / "outputs"),
+                "CI_BASE_SHA": "", "RUNNER_TEMP": str(self.root), "PIN": PIN, "VERSION": "1.23.4",
                 "RECIPE": "Dockerfile", "PLAYWRIGHT_VERSION": "1.23.4", "PINNED": "",
                 "BROWSER_CONTAINER": CONTAINER, "SERVICE_NETWORK": "fixture-network",
                 "GROUPED": "false", "RUNTIME": "full",
@@ -107,6 +113,84 @@ class BrowserSteps(unittest.TestCase):
                 smoke, = self.step("smoke")
                 self.assertIn(expected, smoke)
                 self.assertIn("/tmp/verify-ci-runtime.sh", smoke)
+
+    def test_prefetch_uses_verified_recipe_and_erases_ephemeral_credentials(self):
+        def git(*args):
+            return subprocess.check_output(["git", "-c", "user.name=CI", "-c", "user.email=ci@example.invalid",
+                                            *args], cwd=self.root, text=True).strip()
+
+        git("init", "-q")
+        tools = self.root / "selfhost"
+        tools.mkdir()
+        recipe = (self.root / "Dockerfile").read_bytes()
+        (tools / "Dockerfile.ci").write_bytes(recipe)
+        pin = tools / "ci-runtime.json"
+        pin.write_text(json.dumps({"digest": PIN, "recipeSha256": hashlib.sha256(recipe).hexdigest(),
+                                   "playwright": "1.23.4"}))
+        package = self.root / "package.json"
+        package.write_text(json.dumps({"devDependencies": {"@playwright/test": "1.23.4"}}))
+        git("add", "selfhost", "package.json")
+        git("commit", "-qm", "fixture")
+        base = git("rev-parse", "HEAD")
+        for fail in ("", "pull"):
+            outputs = self.root / "outputs"
+            outputs.write_text("")
+            login, pull = self.step("prefetch", CI_BASE_SHA=base, FAIL=fail)
+            self.assertIn("login", login)
+            self.assertNotIn("test-only", login)
+            self.assertTrue(pull[-1].endswith("@" + PIN))
+            self.assertFalse(Path(login[1]).exists())
+            self.assertEqual("digest=" in outputs.read_text(), bool(fail))
+        for changed in (package, tools / "Dockerfile.ci", pin):
+            old = changed.read_text()
+            changed.write_text(old.replace("1.23.4", "2.0.0") if changed == package else old + " ")
+            git("commit", "-qam", "changed input")
+            self.assertEqual(self.step("prefetch", CI_BASE_SHA=base), [])
+            changed.write_text(old)
+            git("commit", "-qam", "restore input")
+
+    def test_cache_publisher_requires_the_matching_tools_and_a_real_smoke_step_before_save(self):
+        publisher = yaml.safe_load((WORKFLOW.parent / "tools.yml").read_text())["jobs"]["tools"]
+        steps = publisher["steps"]
+        command = next(step["run"] for step in steps if "run" in step)
+        recipe = b"FROM fixture\n"
+        directory = self.root / "selfhost"
+        directory.mkdir()
+        (directory / "Dockerfile.ci").write_bytes(recipe)
+        (directory / "ci-runtime.json").write_text(json.dumps({
+            "digest": PIN, "recipeSha256": hashlib.sha256(recipe).hexdigest(), "playwright": "1.23.4",
+        }))
+        for version, failure, operations in (
+            ("1.23.4", "", ["build", "run", "save"]),
+            ("1.23.4", "run", ["build", "run"]),
+            ("2.0.0", "", []),
+        ):
+            (self.root / "package.json").write_text(json.dumps({"devDependencies": {"@playwright/test": version}}))
+            calls = self.root / "calls"
+            calls.write_text("")
+            result = subprocess.run(["bash", "-eo", "pipefail", "-c", command],
+                                    cwd=self.root, timeout=5, capture_output=True, text=True,
+                                    env={"PATH": f"{self.root}:{os.environ['PATH']}", "RUNNER_TEMP": directory,
+                                         "FAIL": failure})
+            self.assertEqual(result.returncode == 0, "save" in operations, result.stderr)
+            args = [json.loads(line) for line in calls.read_text().splitlines()]
+            self.assertEqual([call[0] for call in args], operations)
+            if args:
+                self.assertEqual(args[0][-1], "-")
+                self.assertEqual(args[0][2], "sop-ci-tools:" + PIN.split(":")[1])
+
+    def test_candidate_jobs_cannot_write_the_tool_cache_and_only_reuse_matching_tools(self):
+        workflow = yaml.safe_load(WORKFLOW.read_text())
+        for job in workflow["jobs"].values():
+            self.assertIn(job.get("cache-mode", workflow["cache-mode"]), ("read", "none"))
+        load, inspect = self.step("tools", CACHE=CACHED)
+        self.assertEqual(load[0], "load")
+        self.assertEqual(inspect[-1], "sop-ci-tools:" + PIN.split(":")[1])
+        self.assertIn("image=" + CACHED, (self.root / "outputs").read_text())
+        self.step("image", PINNED=PIN, TOOL_PIN=PIN, TOOL_IMAGE=CACHED)
+        self.assertEqual(self.image.read_text().strip(), CACHED)
+        self.step("image", PINNED=PIN, TOOL_PIN="sha256:" + "e" * 64, TOOL_IMAGE=CACHED)
+        self.assertEqual(self.image.read_text().strip(), BUILT)
 
     def test_invalid_cached_id_fails_closed(self):
         self.step("image", status=1, PINNED=PIN, CACHE="mutable:latest")

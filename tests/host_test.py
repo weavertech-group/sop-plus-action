@@ -111,6 +111,61 @@ class HostSteps(unittest.TestCase):
                     self.assertIn("do not match", result.stderr)
             self.assertEqual(json.loads(plan.read_text()), selected)
 
+    def test_archive_is_owned_by_one_runner_and_the_host_keeps_its_other_media_checks(self):
+        plan = self.root / "plan"
+        outputs = self.root / "outputs"
+        archive_steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["archive"]["steps"]
+        archive_plan = next(step for step in archive_steps if step.get("id") == "plan")
+        for split, count, office, python in (
+            (False, 1, False, []), (True, 4, False, []), (True, 4, True, []),
+            (True, 4, False, ["tests"]), (True, 0, False, []),
+        ):
+            with self.subTest(split=split, count=count, office=office, python=python):
+                plan.write_text(json.dumps({
+                    "checks": {"officeAttachments": office, "pythonDirs": python, "workbuddyWindows": False},
+                    "vitest": {"unit": [], "archive": ["archive.test.ts"] * count, "postgres": [], "perf": []},
+                    "needsHostMediaTools": bool(count or office or python),
+                }))
+                env = dict(SOP_PLUS_CI_PLAN=str(plan), GITHUB_OUTPUT=str(outputs), SPLIT_ARCHIVE=str(split).lower())
+                outputs.write_text("")
+                self.step("plan", **env)
+                self.step("checks", **env)
+                flags = dict(line.split("=", 1) for line in outputs.read_text().splitlines())
+                on_host = count > 0 and not split
+                self.assertEqual(flags["archive"], str(on_host).lower())
+                self.assertEqual(flags["reports"], str(on_host).lower())
+                self.assertEqual(flags["media"], str(bool(on_host or office or python)).lower())
+                if split:
+                    outputs.write_text("")
+                    subprocess.run(["bash", "-eo", "pipefail", "-c", archive_plan["run"]],
+                                   env={**os.environ, **env}, check=True, timeout=5)
+                    self.assertEqual(outputs.read_text().strip(), f"media={str(count > 0).lower()}")
+
+    def test_archive_inventory_rejects_missing_duplicate_or_unselected_files(self):
+        runtime = self.root / ".runtime"
+        runtime.mkdir()
+        plan = runtime / "ci-plan.json"
+        plan.write_text(json.dumps({"vitest": {"archive": ["a.test.ts", "b.test.ts"]}}))
+        for names, code in ((["b", "a"], 0), (["a"], 5), (["a", "a"], 5), (["a", "b", "c"], 5)):
+            (runtime / "vitest-report-archive.json").write_text(json.dumps({
+                "testResults": [{"name": str(self.root / f"{name}.test.ts")} for name in names],
+            }))
+            self.step("inventory", code, SOP_PLUS_CI_PLAN=plan, GITHUB_WORKSPACE=self.root)
+
+    def test_extended_hints_require_the_actual_runtime_and_archive_ownership(self):
+        event = self.root / "event.json"
+        plan = self.root / "plan.json"
+        revision = {"source": "1" * 40, "base": "2" * 40, "head": "3" * 40}
+        resources = {"lightweight": False, "hostPostgres": True, "browserPostgres": False}
+        selected = {**resources, "parallelArchive": True,
+                    "browser": {"mode": "selective", "runtime": "chromium", "activeSuites": ["stateless"]}}
+        plan.write_text(json.dumps(selected))
+        hints = {**revision, **resources, "browser": True, "parallelArchive": True, "runtime": "chromium"}
+        for overrides in ({}, {"parallelArchive": False}, {"runtime": "none"}, {"parallelArchive": "true"}):
+            event.write_text(json.dumps({"inputs": {"plan": json.dumps({**hints, **overrides})}}))
+            self.step("selection", 5 if overrides else 0, SOP_PLUS_CI_PLAN=plan, GITHUB_EVENT_PATH=event,
+                      SOURCE_SHA=revision["source"], CI_BASE_SHA=revision["base"], HEAD_SHA=revision["head"])
+
     def test_preserves_failed_results_when_performance_is_not_selected(self):
         runtime = self.root / ".runtime"
         runtime.mkdir()

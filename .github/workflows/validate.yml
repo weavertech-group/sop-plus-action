@@ -31,6 +31,8 @@ jobs:
       - parallel:
           - name: Test host checks, resource selection and failure handling
             run: /usr/bin/python3 -B -m unittest discover -s tests -p 'host_test.py' -v
+          - name: Test status isolation and stale callbacks
+            run: /usr/bin/python3 -B -m unittest discover -s tests -p 'status_test.py' -v
           - name: Test browser setup, isolation and cleanup
             run: /usr/bin/python3 -B -m unittest discover -s tests -p 'browser_test.py' -v
       - wait-all:

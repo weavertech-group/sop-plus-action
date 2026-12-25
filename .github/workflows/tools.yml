@@ -1,0 +1,57 @@
+name: Cache browser tools
+
+on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/tools.yml"]
+  workflow_dispatch:
+
+permissions: {}
+cache-mode: write
+
+concurrency:
+  group: cache-browser-tools
+  cancel-in-progress: false
+
+jobs:
+  tools:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Read the tool recipe from trusted main
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: weavertech-group/sop-plus
+          ref: main
+          token: ${{ secrets.SOP_PLUS_GH }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /package.json
+            /selfhost/Dockerfile.ci
+            /selfhost/ci-runtime.json
+            /scripts/verify-ci-runtime.sh
+
+      - name: Cache the verified tool image alone
+        id: cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/browser-tools.tar
+          key: browser-tools-v2-${{ hashFiles('selfhost/ci-runtime.json', 'selfhost/Dockerfile.ci') }}
+          lookup-only: true
+
+      - name: Build and smoke test the tool image with no application build context
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          version=$(jq -er '.devDependencies["@playwright/test"]' package.json)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          recipe=$(sha256sum selfhost/Dockerfile.ci | cut -d' ' -f1)
+          digest=$(jq -er --arg version "$version" --arg recipe "$recipe" '
+            select(.playwright == $version and .recipeSha256 == $recipe) | .digest' selfhost/ci-runtime.json)
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          tag="sop-ci-tools:${digest#sha256:}"
+          docker build --tag "$tag" --build-arg "PLAYWRIGHT_VERSION=$version" - < selfhost/Dockerfile.ci
+          docker run --rm --shm-size=1g -v "$PWD/scripts/verify-ci-runtime.sh:/tmp/smoke.sh:ro" "$tag" bash /tmp/smoke.sh
+          docker save --output "$RUNNER_TEMP/browser-tools.tar" "$tag"
