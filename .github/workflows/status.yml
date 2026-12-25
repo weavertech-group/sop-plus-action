@@ -11,7 +11,10 @@ permissions:
   actions: read
 
 concurrency:
-  group: status-${{ github.event.workflow_run.inputs.head_sha || github.event.workflow_run.inputs.source_sha || github.event.workflow_run.display_title }}
+  # Different run titles can update the same commit and context. Serialize the
+  # short read/compare/write operation without dropping pending completions.
+  group: publish-sop-plus-status
+  queue: max
 
 jobs:
   publish:
@@ -24,13 +27,24 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ github.event.workflow_run.id }}
         run: gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" > "$RUNNER_TEMP/run.json"
-      - name: Set CI Gate on the source commit
+      - name: Report the verified scopes on the source commit
+        id: publish
         env:
           GH_TOKEN: ${{ secrets.SOP_PLUS_GH }}
         run: |
           set -euo pipefail
           run="$RUNNER_TEMP/run.json"
-          sha=$(jq -er '.display_title | capture("^Tests (?<sha>[0-9a-f]{40}) from [0-9a-f]{40}$").sha' "$run")
+          title=$(jq -er .display_title "$run")
+          [[ "$title" =~ ^Tests\ ([0-9a-f]{40})\ from\ ([0-9a-f]{40})(\ full|\ pair)?$ ]]
+          sha=${BASH_REMATCH[1]}
+          source=${BASH_REMATCH[2]}
+          scope=${BASH_REMATCH[3]}
+          contexts=('CI Gate')
+          if [[ "$sha" == "$source" ]]; then
+            contexts=('CI Full')
+            # Combined, plugin and earlier exact requests also own the merge gate.
+            if [[ "$scope" != ' full' ]]; then contexts+=('CI Gate'); fi
+          fi
           url=$(jq -er .html_url "$run")
           case "$(jq -r '.conclusion // "pending"' "$run")" in
             success) state=success ;;
@@ -40,12 +54,15 @@ jobs:
           esac
           # GitHub can emit in_progress again as downstream jobs start.
           # Ignore duplicates and late cancellations of superseded runs.
-          previous=$(gh api "repos/weavertech-group/sop-plus/commits/$sha/status" \
-            --jq '[.statuses[] | select(.context == "CI Gate")][0] | [.state, .target_url] | @tsv')
-          read -r last_state last_url <<< "$previous"
-          if [[ "$last_url" == "$url" && "$last_state" == "$state" ]]; then exit 0; fi
-          id=$(jq -r .id "$run")
-          if [[ "$last_url" =~ /actions/runs/([0-9]+) ]] && (( BASH_REMATCH[1] > id )); then exit 0; fi
-          gh api --method POST "repos/weavertech-group/sop-plus/statuses/$sha" \
-            -f context='CI Gate' -f state="$state" -f target_url="$url" \
-            -f "description=SOP Plus tests: $state" --jq '[.state,.target_url]'
+          id=$(jq -er .id "$run")
+          statuses=$(gh api "repos/weavertech-group/sop-plus/commits/$sha/status")
+          for context in "${contexts[@]}"; do
+            previous=$(jq -r --arg context "$context" '
+              [.statuses[] | select(.context == $context)][0] | [.state,.target_url] | @tsv' <<<"$statuses")
+            read -r last_state last_url <<< "$previous"
+            if [[ "$last_url" == "$url" && "$last_state" == "$state" ]]; then continue; fi
+            if [[ "$last_url" =~ /actions/runs/([0-9]+) ]] && (( BASH_REMATCH[1] > id )); then continue; fi
+            gh api --method POST "repos/weavertech-group/sop-plus/statuses/$sha" \
+              -f "context=$context" -f "state=$state" -f "target_url=$url" \
+              -f "description=SOP Plus tests: $state" --jq '[.state,.target_url]'
+          done

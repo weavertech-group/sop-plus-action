@@ -1,9 +1,17 @@
 name: Tests
-run-name: Tests ${{ inputs.head_sha || inputs.source_sha }} from ${{ inputs.source_sha }}
+run-name: Tests ${{ inputs.head_sha || inputs.source_sha }} from ${{ inputs.source_sha }}${{ inputs.scope == 'full' && ' full' || inputs.scope == 'shareable' && ' pair' || '' }}
 
 on:
   workflow_dispatch:
     inputs:
+      scope:
+        description: PR, shareable PR, exact full run, or full run covering both gates
+        type: choice
+        options:
+          - both
+          - pr
+          - shareable
+          - full
       source_sha:
         required: true
         type: string
@@ -20,10 +28,11 @@ on:
         type: string
 
 permissions: {}
+cache-mode: none
 
 concurrency:
   group: tests-${{ inputs.group }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ inputs.scope != 'full' }}
 
 defaults:
   run:
@@ -45,6 +54,9 @@ jobs:
     env:
       SOP_PLUS_TEST_PGVECTOR: "1"
       SOP_PLUS_TEST_DATABASE_URL: ""
+      # Keep exactly one owner for every selected archive test. When
+      # preflight is unavailable, each runner checks the actual selection.
+      SPLIT_ARCHIVE: &split-archive ${{ github.ref == 'refs/heads/main' && (inputs.plan == '' || fromJSON(inputs.plan).parallelArchive) }}
     services:
       postgres:
         image: ${{ (inputs.plan == '' || fromJSON(inputs.plan).hostPostgres) && 'pgvector/pgvector:pg17' || '' }}
@@ -62,9 +74,13 @@ jobs:
     steps:
       - &validate
         name: Validate revision
+        env:
+          SCOPE: ${{ inputs.scope }}
         run: |
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
           [[ -z "$CI_BASE_SHA" || "$CI_BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$SCOPE" == full ]]; then test -z "$CI_BASE_SHA"; fi
+          if [[ "$SCOPE" == shareable || "$SCOPE" == pr ]]; then test -n "$CI_BASE_SHA"; fi
 
       - &checkout
         name: Check out the candidate and its parents
@@ -116,7 +132,7 @@ jobs:
         run: node scripts/ci-plan.mjs --out "$SOP_PLUS_CI_PLAN"
 
       # Dispatch may reserve fewer resources, but it can never select tests.
-      # The host checks all four switches, even when the browser job is skipped.
+      # The host also checks the resources of jobs that did not start.
       - &selection
         name: Validate resource requirements against the local selection
         id: selection
@@ -129,19 +145,27 @@ jobs:
                 ([.lightweight, .hostPostgres, .browserPostgres] | all(type == "boolean")) and
                 (.browser.activeSuites | type == "array") and
                 ((.browser.mode != "none") == (.browser.activeSuites | length > 0)) and
-                $request == {
+                $request == ({
                   source: env.SOURCE_SHA, base: env.CI_BASE_SHA, head: env.HEAD_SHA,
                   lightweight, hostPostgres, browserPostgres, browser: (.browser.mode != "none")
-                })
+                } + (if $request | has("parallelArchive") then
+                  {parallelArchive, runtime: .browser.runtime}
+                else {} end)))
             then $request else error("Resource requirements do not match this merge revision") end
           '
 
       - name: Plan host checks
         id: plan
         run: |
-          jq -er '"media=\(.needsHostMediaTools)", "go=\(.checks.workbuddyWindows)"' "$SOP_PLUS_CI_PLAN" >> "$GITHUB_OUTPUT"
+          jq -er '
+            "media=\(.needsHostMediaTools and
+              (env.SPLIT_ARCHIVE != "true" or .checks.officeAttachments or
+               any(.checks.pythonDirs[]; . != "integrations/workbuddy/yanwai")))",
+            "go=\(.checks.workbuddyWindows)"
+          ' "$SOP_PLUS_CI_PLAN" >> "$GITHUB_OUTPUT"
 
-      - name: Install document and media tools
+      - &media
+        name: Install document and media tools
         if: steps.plan.outputs.media == 'true'
         timeout-minutes: 8
         run: |
@@ -168,6 +192,7 @@ jobs:
             [.vitest | .unit, .postgres, .archive, .perf] as $projects |
             if all($projects[]; type == "array")
             then . else error("Incomplete Vitest project selection") end |
+            if env.SPLIT_ARCHIVE == "true" then .vitest.archive = [] else . end |
             . as $plan | .checks |
             if (.pythonDirs - ["tests", "scripts/historical-archive", "integrations/workbuddy/yanwai"]) != []
             then error("Unknown Python test directory") else . end |
@@ -177,7 +202,7 @@ jobs:
               python: (.pythonDirs | index("tests") != null),
               archivePython: (.pythonDirs | index("scripts/historical-archive") != null),
               workbuddyPython: (.pythonDirs | index("integrations/workbuddy/yanwai") != null),
-              reports: any($projects[]; length > 0),
+              reports: any($plan.vitest | .unit, .postgres, .archive, .perf; length > 0),
               unit: ($plan.vitest.unit | length > 0),
               postgres: ($plan.vitest.postgres | length > 0),
               archive: ($plan.vitest.archive | length > 0),
@@ -223,6 +248,7 @@ jobs:
         if: ${{ !cancelled() && steps.checks.outputs.postgres == 'true' }}
         background: true
         env: &database
+          SOP_PLUS_CI_DISPOSABLE_POSTGRES_PORT: ${{ job.services.postgres.ports['5432'] }}
           SOP_PLUS_TEST_DATABASE_URL: postgresql://sop_plus_ci:disposable-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/sop_plus_ci
         run: pnpm exec vitest run --project=postgres --maxWorkers=4 --reporter=default --reporter=json --outputFile.json=.runtime/vitest-report-postgres.json
 
@@ -306,9 +332,21 @@ jobs:
       - wait-all:
 
       - name: Vitest archive
+        id: archive
         if: ${{ !cancelled() && steps.checks.outputs.archive == 'true' }}
         env: *database
-        run: pnpm exec vitest run --project=archive --maxWorkers=4 --reporter=default --reporter=json --outputFile.json=.runtime/vitest-report-archive.json
+        run: &archive-tests pnpm exec vitest run --project=archive --maxWorkers=4 --reporter=default --reporter=json --outputFile.json=.runtime/vitest-report-archive.json
+
+      - &inventory
+        name: Check archive file coverage
+        id: inventory
+        if: ${{ !cancelled() && steps.archive.outcome == 'success' }}
+        run: |
+          jq -e --slurpfile plan "$SOP_PLUS_CI_PLAN" '
+            [.testResults[].name | ltrimstr(env.GITHUB_WORKSPACE + "/")] | sort |
+            if . == ($plan[0].vitest.archive | sort) then length
+            else error("Archive report differs from the selected file list") end
+          ' .runtime/vitest-report-archive.json
 
       - name: Vitest performance
         if: ${{ !cancelled() && steps.checks.outputs.perf == 'true' }}
@@ -342,7 +380,45 @@ jobs:
             exit 1
           fi
 
+  archive:
+    if: *split-archive
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      SOP_PLUS_TEST_PGVECTOR: "1"
+      SOP_PLUS_TEST_DATABASE_URL: ""
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env: *postgres
+        ports:
+          - 5432
+        options: *health
+    steps:
+      - *validate
+      - *checkout
+      - *candidate
+      - *node
+      - *pnpm
+      - *install
+      - *compute
+      - *selection
+      - name: Select archive tools
+        id: plan
+        run: |
+          jq -er 'if (.vitest.archive | type) == "array" then "media=\(.vitest.archive | length > 0)"
+            else error("Missing archive test selection") end' "$SOP_PLUS_CI_PLAN" >> "$GITHUB_OUTPUT"
+      - *media
+      - name: Vitest archive
+        id: archive
+        if: steps.plan.outputs.media == 'true'
+        env: *database
+        run: *archive-tests
+      - *inventory
+      - *verify
+
   browser:
+    cache-mode: read
     if: github.ref == 'refs/heads/main' && (inputs.plan == '' || fromJSON(inputs.plan).browser)
     runs-on: ubuntu-24.04
     timeout-minutes: 180
@@ -361,24 +437,56 @@ jobs:
       - *candidate
 
       # Drop registry credentials before any candidate command runs.
-      - name: Prefetch pinned tools for full runs
-        if: inputs.base_sha == ''
+      - name: Prefetch matching tool image before running candidate code
+        id: prefetch
+        if: inputs.plan == '' || fromJSON(inputs.plan).runtime == 'full'
         env:
           GHCR_TOKEN: ${{ github.token }}
         run: |
-          if [[ -z "$(git ls-tree --name-only HEAD -- selfhost/ci-runtime.json)" ]]; then
-            echo 'This revision has no pinned runtime.'
+          ref=${CI_BASE_SHA:-HEAD}
+          if ! git cat-file -e "$ref:selfhost/ci-runtime.json" ||
+             ! git diff --quiet "$ref" HEAD -- selfhost/ci-runtime.json selfhost/Dockerfile.ci; then
+            echo 'No unchanged runtime pin. Build the candidate recipe locally.'
             exit 0
           fi
-          digest=$(git show HEAD:selfhost/ci-runtime.json | jq -er '.digest')
-          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          recipe=$(git show HEAD:selfhost/Dockerfile.ci | sha256sum | cut -d' ' -f1)
+          version=$(git show HEAD:package.json | jq -er '.devDependencies["@playwright/test"]')
+          digest=$(git show "$ref:selfhost/ci-runtime.json" | jq -r --arg recipe "$recipe" --arg version "$version" '
+            select(.recipeSha256 == $recipe and .playwright == $version) | .digest')
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ || ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo 'Runtime pin does not match the recipe and Playwright version.'
+            exit 0
+          fi
           config=$(mktemp -d)
           trap 'rm -rf -- "$config"' EXIT
           if printf '%s' "$GHCR_TOKEN" | docker --config "$config" login ghcr.io --username "$GITHUB_ACTOR" --password-stdin &&
              timeout 90 docker --config "$config" pull "ghcr.io/weavertech-group/sop-plus-ci-runtime@$digest"; then
             echo 'Pinned runtime available locally.'
           else
-            echo 'Building the pinned runtime from source on this runner.'
+            echo '::warning::Pinned runtime unavailable. Check the GHCR version and Actions package access for sop-plus-action.'
+            echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Only the dedicated main-branch publisher can populate this cache.
+      - name: Restore tool image if the registry is unavailable
+        if: steps.prefetch.outputs.digest != ''
+        id: restore
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/browser-tools.tar
+          key: browser-tools-v2-${{ hashFiles('selfhost/ci-runtime.json', 'selfhost/Dockerfile.ci') }}
+
+      - name: Load cached tools
+        id: tools
+        if: steps.restore.outputs.cache-hit == 'true'
+        env:
+          PIN: ${{ steps.prefetch.outputs.digest }}
+        run: |
+          if docker load --input "$RUNNER_TEMP/browser-tools.tar" &&
+             image=$(docker image inspect --format '{{.Id}}' "sop-ci-tools:${PIN#sha256:}"); then
+            echo "image=$image" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Tool cache could not be loaded. Building from the local recipe."
           fi
 
       - *node
@@ -409,12 +517,17 @@ jobs:
             if: steps.plan.outputs.runtime != 'none'
             env:
               PINNED: ${{ steps.plan.outputs.pinned }}
+              TOOL_PIN: ${{ steps.prefetch.outputs.digest }}
+              TOOL_IMAGE: ${{ steps.tools.outputs.image }}
               RECIPE: ${{ steps.plan.outputs.recipe }}
               PLAYWRIGHT_VERSION: ${{ steps.plan.outputs.playwright }}
             run: |
               if [[ -n "$PINNED" ]] && image=$(docker image inspect --format '{{.Id}}' "ghcr.io/weavertech-group/sop-plus-ci-runtime@$PINNED"); then
                 echo "$image" > .runtime/browser-image
                 echo "Browser runtime — prebuilt" >> "$GITHUB_STEP_SUMMARY"
+              elif [[ -n "$TOOL_IMAGE" && -n "$PINNED" && "$PINNED" == "$TOOL_PIN" ]]; then
+                echo "$TOOL_IMAGE" > .runtime/browser-image
+                echo "Browser runtime — local tool cache" >> "$GITHUB_STEP_SUMMARY"
               else
                 docker build --iidfile .runtime/browser-image --build-arg "PLAYWRIGHT_VERSION=$PLAYWRIGHT_VERSION" - < "$RECIPE"
                 echo "Browser runtime — local build" >> "$GITHUB_STEP_SUMMARY"
