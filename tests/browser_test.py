@@ -28,7 +28,8 @@ with open("calls", "a") as log:
     print(json.dumps(args), file=log)
 if "--config" in args:
     Path(args[args.index("--config") + 1], "config.json").write_text("test-only")
-if os.getenv("FAIL") in (args[0], args[-1]) or (os.getenv("FAIL") == "pull" and "pull" in args):
+operation = args[2] if args[0] == "--config" else args[0]
+if os.getenv("FAIL") in (operation, args[-1]):
     print("observed value")
     print("expected value", file=sys.stderr)
     sys.exit(42)
@@ -51,10 +52,10 @@ elif args[0] == "run" and os.getenv("GROUPED") == "true":
 class BrowserSteps(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["browser"]["steps"]
+        cls.steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["browser"]["steps"]
         cls.commands = {
             step["id"]: step["run"]
-            for group in steps
+            for group in cls.steps
             for step in group.get("parallel", [group])
             if "id" in step and "run" in step
         }
@@ -132,15 +133,18 @@ class BrowserSteps(unittest.TestCase):
         git("add", "selfhost", "package.json")
         git("commit", "-qm", "fixture")
         base = git("rev-parse", "HEAD")
-        for fail in ("", "pull"):
-            outputs = self.root / "outputs"
-            outputs.write_text("")
-            login, pull = self.step("prefetch", CI_BASE_SHA=base, FAIL=fail)
-            self.assertIn("login", login)
-            self.assertNotIn("test-only", login)
-            self.assertTrue(pull[-1].endswith("@" + PIN))
-            self.assertFalse(Path(login[1]).exists())
-            self.assertEqual("digest=" in outputs.read_text(), bool(fail))
+        for fail in ("", "login", "pull"):
+            with self.subTest(failure=fail):
+                outputs = self.root / "outputs"
+                outputs.write_text("")
+                login, *pulls = self.step("prefetch", CI_BASE_SHA=base, FAIL=fail)
+                self.assertIn("login", login)
+                self.assertNotIn("test-only", login)
+                self.assertEqual([pull[-1] for pull in pulls], [] if fail == "login" else [
+                    "ghcr.io/weavertech-group/sop-plus-ci-runtime@" + PIN,
+                ])
+                self.assertFalse(Path(login[1]).exists())
+                self.assertEqual(outputs.read_text(), f"digest={PIN}\n" if fail else "")
         for changed in (package, tools / "Dockerfile.ci", pin):
             old = changed.read_text()
             changed.write_text(old.replace("1.23.4", "2.0.0") if changed == package else old + " ")
@@ -179,6 +183,19 @@ class BrowserSteps(unittest.TestCase):
                 self.assertEqual(args[0][-1], "-")
                 self.assertEqual(args[0][2], "sop-ci-tools:" + PIN.split(":")[1])
 
+    def test_trusted_tool_setup_finishes_before_installing_candidate_dependencies(self):
+        expected = ["prefetch", "restore", "tools", "Install locked dependencies"]
+        serial = {
+            step.get("id", step.get("name")): step
+            for step in self.steps if not step.get("background")
+        }
+        self.assertEqual([name for name in serial if name in expected], expected)
+        restore, tools = serial["restore"], serial["tools"]
+        self.assertTrue(restore["uses"].startswith("actions/cache/restore@"))
+        self.assertEqual(restore["if"], "steps.prefetch.outputs.digest != ''")
+        self.assertNotIn("restore-keys", restore["with"])
+        self.assertEqual(tools["if"], "steps.restore.outputs.cache-hit == 'true'")
+
     def test_candidate_jobs_cannot_write_the_tool_cache_and_only_reuse_matching_tools(self):
         workflow = yaml.safe_load(WORKFLOW.read_text())
         for job in workflow["jobs"].values():
@@ -191,6 +208,17 @@ class BrowserSteps(unittest.TestCase):
         self.assertEqual(self.image.read_text().strip(), CACHED)
         self.step("image", PINNED=PIN, TOOL_PIN="sha256:" + "e" * 64, TOOL_IMAGE=CACHED)
         self.assertEqual(self.image.read_text().strip(), BUILT)
+
+    def test_cache_load_or_tag_lookup_failure_falls_back_to_a_local_build(self):
+        for failure, operations in (("load", ["load"]), ("image", ["load", "image"])):
+            with self.subTest(failure=failure):
+                outputs = self.root / "outputs"
+                outputs.write_text("")
+                calls = self.step("tools", FAIL=failure, CACHE=CACHED)
+                self.assertEqual([call[0] for call in calls], operations)
+                self.assertEqual(outputs.read_text(), "")
+                self.step("image", PINNED=PIN, TOOL_PIN=PIN)
+                self.assertEqual(self.image.read_text().strip(), BUILT)
 
     def test_invalid_cached_id_fails_closed(self):
         self.step("image", status=1, PINNED=PIN, CACHE="mutable:latest")

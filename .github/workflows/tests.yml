@@ -476,6 +476,8 @@ jobs:
           path: ${{ runner.temp }}/browser-tools.tar
           key: browser-tools-v2-${{ hashFiles('selfhost/ci-runtime.json', 'selfhost/Dockerfile.ci') }}
 
+      # Resolve the cached tag to an image ID before dependency installation
+      # can run candidate code with access to this runner's archive and Docker daemon.
       - name: Load cached tools
         id: tools
         if: steps.restore.outputs.cache-hit == 'true'
