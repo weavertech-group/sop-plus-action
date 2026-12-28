@@ -33,6 +33,17 @@ if name == "dpkg-query":
         print("installed" if os.getenv("INSTALLED") else "missing")
 if name == "pnpm" and "--version" in args:
     print("Version " + os.getenv("CLI_VERSION", "1.23.4"))
+if name == "git":
+    if args[:2] == ["cat-file", "-e"]:
+        sys.exit(0 if "STABLE_CONFIG" in os.environ else 1)
+    if args[0] == "show":
+        print(os.environ["STABLE_CONFIG"])
+    if args[:2] == ["cat-file", "-t"]:
+        if not (os.getenv("STABLE_PRESENT") or Path("stable-fetched").exists()):
+            sys.exit(1)
+        print("commit")
+    if "fetch" in args:
+        Path("stable-fetched").touch()
 if name == "sudo" and "bash" in args:
     os.execvp("bash", args[args.index("bash"):])
 """
@@ -44,7 +55,7 @@ class BrowserSteps(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         (self.root / "package.json").write_text(json.dumps({"devDependencies": {"@playwright/test": "1.23.4"}}))
-        for name in ("node", "docker", "dpkg-query", "pnpm", "sudo"):
+        for name in ("node", "docker", "dpkg-query", "git", "pnpm", "sudo"):
             cli = self.root / name
             cli.write_text(CLI)
             cli.chmod(0o755)
@@ -60,6 +71,7 @@ class BrowserSteps(unittest.TestCase):
                 "GITHUB_OUTPUT": str(self.root / "outputs"), "SOP_PLUS_CI_PLAN": str(self.root / "plan"),
                 "PLAYWRIGHT_BROWSERS_PATH": str(self.root / "pw"), "VERSION": "1.23.4",
                 "SOP_PLUS_CI_BROWSER_LANE": "all", "DATABASE": "false", "GROUPED": "false",
+                "SOURCE_SHA": "b" * 40, "SOURCE_READ_TOKEN": "synthetic-read-credential",
                 "POSTGRES_ID": "a" * 64, **env,
             },
         )
@@ -99,6 +111,42 @@ class BrowserSteps(unittest.TestCase):
         self.assertFalse(matrix["fail-fast"])
         self.assertIn("""inputs.split_browser && '["workflows","journeys"]' || '["all"]'""", matrix["matrix"]["lane"])
         self.assertEqual(BROWSER["env"]["SOP_PLUS_CI_BROWSER_LANE"], "${{ matrix.lane }}")
+
+    def test_stable_fetch_uses_only_the_pinned_sha_before_candidate_code_runs(self):
+        self.assertEqual(self.step("stable-source"), [["git", "cat-file", "-e", "b" * 40 + ":config/stable-ui.json"]])
+        revision = "9" * 40
+        configured = json.dumps({"revision": revision})
+        calls = self.step("stable-source", STABLE_CONFIG=configured, STABLE_PRESENT="1")
+        self.assertEqual(calls[-1], ["git", "cat-file", "-t", revision])
+        self.assertFalse(any("fetch" in call for call in calls))
+        fetch, = [call for call in self.step("stable-source", STABLE_CONFIG=configured) if "fetch" in call]
+        self.assertEqual(fetch[-3:], ["--no-recurse-submodules", "https://github.com/weavertech-group/sop-plus.git", revision])
+        self.assertNotIn("synthetic-read-credential", " ".join(fetch))
+        self.assertFalse(any("fetch" in call for call in self.step(
+            "stable-source", status=4, STABLE_CONFIG=json.dumps({"revision": "refs/heads/main"}),
+        )))
+        fetch_index = next(i for i, step in enumerate(STEPS) if step.get("id") == "stable-source")
+        candidate_index = next(i for i, step in enumerate(STEPS) if step.get("id") == "candidate")
+        setup_index = next(i for i, step in enumerate(STEPS) if step.get("uses", "").startswith("actions/setup-node@"))
+        self.assertLess(candidate_index, fetch_index)
+        self.assertLess(fetch_index, setup_index)
+
+    def test_dual_client_production_build_requires_its_own_database_suite(self):
+        plan = {"mode": "full", "browserPostgres": True, "browser": {
+            "mode": "full", "runtime": "full", "activeSuites": ["organization-ui"],
+            "tools": {"media": "full", "clientModes": "none", "lane": "journeys", "organizationUi": True},
+        }}
+        (self.root / "plan").write_text(json.dumps(plan))
+        self.step("plan", SOP_PLUS_CI_BROWSER_LANE="journeys")
+        self.assertIn("organizationUi=true", (self.root / "outputs").read_text().splitlines())
+        expected = ["node", "scripts/verify-organization-ui.mjs", "--build", ".runtime/organization-ui-build"]
+        self.assertEqual(self.step("organization-ui"), [expected])
+        self.step("organization-ui", status=42, FAIL="node")
+        for database, organization_ui in ((False, True), (True, False), (True, "true")):
+            plan["browserPostgres"] = database
+            plan["browser"]["tools"]["organizationUi"] = organization_ui
+            (self.root / "plan").write_text(json.dumps(plan))
+            self.step("plan", status=5, SOP_PLUS_CI_BROWSER_LANE="journeys")
 
     def test_browser_cache_is_exact_read_only_and_contains_no_checkout(self):
         self.assertEqual(WORKFLOW_DATA["permissions"], {})
