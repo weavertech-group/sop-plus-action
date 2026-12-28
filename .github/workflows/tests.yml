@@ -12,6 +12,10 @@ on:
           - pr
           - shareable
           - full
+      split_browser:
+        description: Run the complete browser inventory on two runners
+        type: boolean
+        default: false
       source_sha:
         required: true
         type: string
@@ -418,123 +422,92 @@ jobs:
       - *verify
 
   browser:
-    cache-mode: read
     if: github.ref == 'refs/heads/main' && (inputs.plan == '' || fromJSON(inputs.plan).browser)
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: ${{ fromJSON(inputs.split_browser && '["workflows","journeys"]' || '["all"]') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
-    permissions:
-      packages: read
+    timeout-minutes: 90
+    cache-mode: read
+    env:
+      SOP_PLUS_CI_BROWSER_LANE: ${{ matrix.lane }}
     services:
       postgres:
         image: ${{ (inputs.plan == '' || fromJSON(inputs.plan).browserPostgres) && 'pgvector/pgvector:pg17' || '' }}
         env: *postgres
         options: *health
-    env:
-      BROWSER_CONTAINER: sop-plus-ci-browser-${{ github.repository_id }}-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - *validate
       - *checkout
       - *candidate
-
-      # Drop registry credentials before any candidate command runs.
-      - name: Prefetch matching tool image before running candidate code
-        id: prefetch
-        if: inputs.plan == '' || fromJSON(inputs.plan).runtime == 'full'
-        env:
-          GHCR_TOKEN: ${{ github.token }}
-        run: |
-          ref=${CI_BASE_SHA:-HEAD}
-          if ! git cat-file -e "$ref:selfhost/ci-runtime.json" ||
-             ! git diff --quiet "$ref" HEAD -- selfhost/ci-runtime.json selfhost/Dockerfile.ci; then
-            echo 'No unchanged runtime pin. Build the candidate recipe locally.'
-            exit 0
-          fi
-          recipe=$(git show HEAD:selfhost/Dockerfile.ci | sha256sum | cut -d' ' -f1)
-          version=$(git show HEAD:package.json | jq -er '.devDependencies["@playwright/test"]')
-          digest=$(git show "$ref:selfhost/ci-runtime.json" | jq -r --arg recipe "$recipe" --arg version "$version" '
-            select(.recipeSha256 == $recipe and .playwright == $version) | .digest')
-          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ || ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo 'Runtime pin does not match the recipe and Playwright version.'
-            exit 0
-          fi
-          config=$(mktemp -d)
-          trap 'rm -rf -- "$config"' EXIT
-          if printf '%s' "$GHCR_TOKEN" | docker --config "$config" login ghcr.io --username "$GITHUB_ACTOR" --password-stdin &&
-             timeout 90 docker --config "$config" pull "ghcr.io/weavertech-group/sop-plus-ci-runtime@$digest"; then
-            echo 'Pinned runtime available locally.'
-          else
-            echo '::warning::Pinned runtime unavailable. Check the GHCR version and Actions package access for sop-plus-action.'
-            echo "digest=$digest" >> "$GITHUB_OUTPUT"
-          fi
-
-      # Only the dedicated main-branch publisher can populate this cache.
-      - name: Restore tool image if the registry is unavailable
-        if: steps.prefetch.outputs.digest != ''
-        id: restore
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
-        with:
-          path: ${{ runner.temp }}/browser-tools.tar
-          key: browser-tools-v2-${{ hashFiles('selfhost/ci-runtime.json', 'selfhost/Dockerfile.ci') }}
-
-      # Resolve the cached tag to an image ID before dependency installation
-      # can run candidate code with access to this runner's archive and Docker daemon.
-      - name: Load cached tools
-        id: tools
-        if: steps.restore.outputs.cache-hit == 'true'
-        env:
-          PIN: ${{ steps.prefetch.outputs.digest }}
-        run: |
-          if docker load --input "$RUNNER_TEMP/browser-tools.tar" &&
-             image=$(docker image inspect --format '{{.Id}}' "sop-ci-tools:${PIN#sha256:}"); then
-            echo "image=$image" >> "$GITHUB_OUTPUT"
-          else
-            echo "::warning::Tool cache could not be loaded. Building from the local recipe."
-          fi
-
       - *node
       - *pnpm
       - *install
       - *compute
       - *selection
 
-      - name: Plan browser checks
+      - name: Select native browser dependencies
         id: plan
         run: |
-          # Earlier plans lack tool metadata. Use their own full recipe and
-          # both client modes when requested, never an unverified cached image.
-          jq -er --arg version "$(jq -er '.devDependencies["@playwright/test"]' package.json)" '
-            . as $p | .browser |
-            (.tools // {
-              runtime: (if .mode == "none" then "none" else (.runtime // "full") end),
-              recipe: "selfhost/Dockerfile.ci", playwright: $version,
-              verifyChromium: ($p.changedFiles | index("selfhost/Dockerfile.ci-chromium") != null),
-              clientModes: (if $p.checks.buildE2eClient then ((.clientModes // ["auth","noauth"]) | join(",")) else "none" end)
-            }) + {grouped: (.activeSuites | type == "object")}
-            | to_entries[] | "\(.key)=\(.value)"
+          version=$(jq -er '.devDependencies["@playwright/test"]' package.json)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          jq -er --arg version "$version" '
+            . as $plan | .browser |
+            (.runtime // (if .mode == "none" then "none" else "full" end)) as $runtime |
+            (.tools.media // (if $runtime == "full" then "full" else "none" end)) as $media |
+            (.tools.clientModes // (if $plan.checks.buildE2eClient then
+                ((.clientModes // ["auth","noauth"]) | join(",")) else "none" end)) as $modes |
+            if (($runtime | IN("none","chromium","full")) and
+                ($media | IN("none","pdf","full")) and
+                (($runtime == "full") == ($media != "none")) and
+                (($runtime == "none") == (.mode == "none")) and
+                ($modes | IN("none","auth","noauth","auth,noauth")) and
+                ((.tools.lane // "all") == env.SOP_PLUS_CI_BROWSER_LANE) and
+                (env.SOP_PLUS_CI_BROWSER_LANE == "all" or ($plan.mode == "full" and .mode == "full")) and
+                ($runtime == "none" or (.tools.playwright // $version) == $version))
+            then "runtime=\($runtime)","media=\($media)","clientModes=\($modes)","version=\($version)",
+                 "database=\($plan.browserPostgres // false)","grouped=\(.activeSuites | type == "object")"
+            else error("Invalid browser tool selection") end
           ' "$SOP_PLUS_CI_PLAN" >> "$GITHUB_OUTPUT"
 
+      - name: Restore only the matching Playwright binaries
+        if: steps.plan.outputs.runtime != 'none'
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/pw-browsers
+          key: chromium-noble-x64-v1-${{ steps.plan.outputs.version }}
+
       - parallel:
-          - name: Prepare browser image
-            id: image
+          - name: Install Chromium from the locked Playwright CLI
+            id: chromium
             if: steps.plan.outputs.runtime != 'none'
             env:
-              PINNED: ${{ steps.plan.outputs.pinned }}
-              TOOL_PIN: ${{ steps.prefetch.outputs.digest }}
-              TOOL_IMAGE: ${{ steps.tools.outputs.image }}
-              RECIPE: ${{ steps.plan.outputs.recipe }}
-              PLAYWRIGHT_VERSION: ${{ steps.plan.outputs.playwright }}
+              PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/pw-browsers
+              VERSION: ${{ steps.plan.outputs.version }}
             run: |
-              if [[ -n "$PINNED" ]] && image=$(docker image inspect --format '{{.Id}}' "ghcr.io/weavertech-group/sop-plus-ci-runtime@$PINNED"); then
-                echo "$image" > .runtime/browser-image
-                echo "Browser runtime — prebuilt" >> "$GITHUB_STEP_SUMMARY"
-              elif [[ -n "$TOOL_IMAGE" && -n "$PINNED" && "$PINNED" == "$TOOL_PIN" ]]; then
-                echo "$TOOL_IMAGE" > .runtime/browser-image
-                echo "Browser runtime — local tool cache" >> "$GITHUB_STEP_SUMMARY"
-              else
-                docker build --iidfile .runtime/browser-image --build-arg "PLAYWRIGHT_VERSION=$PLAYWRIGHT_VERSION" - < "$RECIPE"
-                echo "Browser runtime — local build" >> "$GITHUB_STEP_SUMMARY"
+              test "$(pnpm exec playwright --version)" = "Version $VERSION"
+              pnpm exec playwright install chromium
+
+          - name: Install missing fonts and selected document tools
+            id: packages
+            if: steps.plan.outputs.runtime != 'none'
+            env:
+              MEDIA: ${{ steps.plan.outputs.media }}
+            run: |
+              packages=(fonts-noto-cjk)
+              case "$MEDIA" in
+                full) packages+=(python3 ffmpeg poppler-utils poppler-data libreoffice-writer libreoffice-calc) ;;
+                pdf) packages+=(poppler-utils poppler-data) ;;
+                none) ;;
+                *) exit 2 ;;
+              esac
+              installed=$(dpkg-query -W -f='${db:Status-Status}\n' "${packages[@]}" 2>/dev/null | grep -cx installed || true)
+              if [[ "$installed" != "${#packages[@]}" ]]; then
+                sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 update
+                sudo env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=2 -o DPkg::Lock::Timeout=120 \
+                  install --yes --no-install-recommends "${packages[@]}"
               fi
-              [[ "$(cat .runtime/browser-image)" =~ ^sha256:[0-9a-f]{64}$ ]]
 
           - name: Build Playwright clients and fixtures
             id: clients
@@ -548,86 +521,100 @@ jobs:
                 *) exit 2 ;;
               esac
 
-          - name: Build and test the changed Chromium recipe
-            id: chromium
-            if: steps.plan.outputs.verifyChromium == 'true'
-            env:
-              PLAYWRIGHT_VERSION: ${{ steps.plan.outputs.playwright }}
-            run: |
-              docker build --iidfile .runtime/chromium-proof-id --build-arg "PLAYWRIGHT_VERSION=$PLAYWRIGHT_VERSION" - < selfhost/Dockerfile.ci-chromium
-              docker run --rm --network none --shm-size=1g --user "$(id -u):$(id -g)" --env HOME=/tmp \
-                --volume "$PWD:/workspace:ro" --workdir /workspace "$(cat .runtime/chromium-proof-id)" \
-                node --input-type=module -e '
-                  import { chromium } from "@playwright/test";
-                  if (process.versions.node.split(".")[0] !== "22") throw Error("Expected Node 22");
-                  const browser = await chromium.launch();
-                  try {
-                    const page = await browser.newPage();
-                    await page.setContent("<title>Chromium</title>");
-                    if (await page.title() !== "Chromium") throw Error("Failed to render");
-                  } finally { await browser.close(); }
-                '
-
-      - name: Verify Chromium and document conversions
+      - name: Verify native Chromium and selected conversions
         id: smoke
-        if: steps.plan.outputs.runtime == 'full'
-        run: |
-          docker run --rm --shm-size=1g -v "$PWD/scripts/verify-ci-runtime.sh:/tmp/verify-ci-runtime.sh:ro" \
-            "$(cat .runtime/browser-image)" bash /tmp/verify-ci-runtime.sh
-
-      - name: Prepare isolated browser volume
-        id: volume
         if: steps.plan.outputs.runtime != 'none'
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/pw-browsers
+          MEDIA: ${{ steps.plan.outputs.media }}
         run: |
-          docker volume create "$BROWSER_CONTAINER-runtime"
-          docker run --rm --user 0:0 --mount "type=volume,source=$BROWSER_CONTAINER-runtime,target=/runtime" \
-            "$(cat .runtime/browser-image)" chown "$(id -u):$(id -g)" /runtime
+          node --input-type=module - <<'NODE'
+          import { chromium } from "@playwright/test";
+          import { accessSync, constants } from "node:fs";
+          if (process.versions.node.split(".")[0] !== "22") throw Error("Expected Node 22");
+          accessSync(chromium.executablePath(), constants.X_OK);
+          const browser = await chromium.launch();
+          try {
+            const page = await browser.newPage();
+            await page.setContent("<title>Chromium</title>");
+            if (await page.title() !== "Chromium") throw Error("Failed to render");
+          } finally { await browser.close(); }
+          NODE
+          fc-list :lang=zh | grep . >/dev/null
+          if [[ "$MEDIA" == none ]]; then exit 0; fi
+          test -r /usr/share/poppler/cMap/Adobe-GB1/UniGB-UCS2-H
+          pdftotext -v
+          if [[ "$MEDIA" == pdf ]]; then exit 0; fi
+          test "$MEDIA" = full
+          ci_smoke_dir=$(mktemp -d)
+          trap 'rm -rf "$ci_smoke_dir"' EXIT
+          python3 - <<'PYTHON'
+          import io, zipfile
+          buffer = io.BytesIO()
+          with zipfile.ZipFile(buffer, 'w', zipfile.ZIP_DEFLATED) as archive:
+              archive.writestr('word/document.xml', '<document>CI-runtime-word</document>')
+          with zipfile.ZipFile(buffer) as archive:
+              assert archive.read('word/document.xml') == b'<document>CI-runtime-word</document>'
+          PYTHON
+          ffmpeg -hide_banner -loglevel error -f lavfi -i color=c=black:s=64x64:r=5 -t 0.4 -c:v libx264 -threads 1 "$ci_smoke_dir/fixture.mp4"
+          test "$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0 "$ci_smoke_dir/fixture.mp4")" = "64,64"
+          printf '{\\rtf1\\ansi CI-runtime-writer}' > "$ci_smoke_dir/writer.rtf"
+          libreoffice "-env:UserInstallation=file://$ci_smoke_dir/lo" --headless --convert-to pdf --outdir "$ci_smoke_dir" "$ci_smoke_dir/writer.rtf"
+          pdftotext "$ci_smoke_dir/writer.pdf" - | grep CI-runtime-writer
+          pdftoppm -f 1 -singlefile -png "$ci_smoke_dir/writer.pdf" "$ci_smoke_dir/page"
+          test -s "$ci_smoke_dir/page.png"
+          pdfimages -list "$ci_smoke_dir/writer.pdf"
+          printf 'item,quantity\nCI-runtime-calc,3\n' > "$ci_smoke_dir/workbook.csv"
+          libreoffice "-env:UserInstallation=file://$ci_smoke_dir/lo" --headless --convert-to xlsx --outdir "$ci_smoke_dir" "$ci_smoke_dir/workbook.csv"
+          libreoffice "-env:UserInstallation=file://$ci_smoke_dir/lo" --headless --convert-to pdf --outdir "$ci_smoke_dir" "$ci_smoke_dir/workbook.xlsx"
+          pdftotext "$ci_smoke_dir/workbook.pdf" - | grep CI-runtime-calc
 
-      - name: Browser suites
+      - name: Run browser suites in a disposable native service
         id: suites
         if: steps.plan.outputs.runtime != 'none'
         env:
-          RUNTIME: ${{ steps.plan.outputs.runtime }}
+          DATABASE: ${{ steps.plan.outputs.database }}
+          POSTGRES_ID: ${{ job.services.postgres.id }}
           GROUPED: ${{ steps.plan.outputs.grouped }}
-          SERVICE_NETWORK: ${{ job.services.postgres.network || 'none' }}
-          SOP_PLUS_OPERATIONS_DATABASE_URL: postgresql://sop_plus_ci:disposable-ci-only@postgres:5432/sop_plus_ci
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/pw-browsers
         run: |
           database=()
-          if [[ "$RUNTIME" == full && "$SERVICE_NETWORK" != none ]]; then database=(--env SOP_PLUS_OPERATIONS_DATABASE_URL); fi
+          network=(--property=PrivateNetwork=yes)
+          if [[ "$DATABASE" == true ]]; then
+            [[ "$POSTGRES_ID" =~ ^[a-f0-9]{64}$ ]]
+            pid=$(docker inspect --format '{{.State.Pid}}' "$POSTGRES_ID")
+            [[ "$pid" =~ ^[1-9][0-9]*$ ]]
+            network=("--property=NetworkNamespacePath=/proc/$pid/ns/net")
+            database=(SOP_PLUS_OPERATIONS_DATABASE_URL=postgresql://sop_plus_ci:disposable-ci-only@127.0.0.1:5432/sop_plus_ci)
+          fi
+          node_dir=$(dirname "$(command -v node)")
           command=(node scripts/ci-browser-groups.mjs)
           if [[ "$GROUPED" == true ]]; then
-            command=(bash -ec "status=0
-              node scripts/ci-browser-groups.mjs a || status=\$?
-              node scripts/ci-browser-groups.mjs b || status=\$?
-              exit \$status")
+            # shellcheck disable=SC2016
+            command=(bash -ec 'status=0
+              node scripts/ci-browser-groups.mjs a || status=$?
+              node scripts/ci-browser-groups.mjs b || status=$?
+              exit $status')
           fi
-          docker run --rm --name "$BROWSER_CONTAINER" --user "$(id -u):$(id -g)" --env HOME=/tmp \
-            --network "$SERVICE_NETWORK" --shm-size=1g --volume "$PWD:/workspace:rw" --workdir /workspace \
-            --mount "type=volume,source=$BROWSER_CONTAINER-runtime,target=/runtime" \
-            --env CI=true --env LANG=C.UTF-8 --env LC_ALL=C.UTF-8 \
-            --env SOP_PLUS_OPERATIONS_VERIFY_DISPOSABLE=1 --env SOP_PLUS_OBJECT_STORE=filesystem \
-            --env SOP_PLUS_CI_RUNTIME_ROOT=/runtime --env SOP_PLUS_CI_PLAN=/workspace/.runtime/ci-plan.json \
-            --env SOP_PLUS_OFFICE_EDITOR=disabled "${database[@]}" \
-            "$(cat .runtime/browser-image)" "${command[@]}"
-
+          # Only the checkout is writable outside the service's private temporary space.
+          # The service never receives the runner environment or the Docker socket.
+          sudo -n systemd-run --quiet --wait --pipe --collect --service-type=exec \
+            --uid="$(id -u)" --gid="$(id -g)" --working-directory="$PWD" \
+            --property=NoNewPrivileges=yes --property=CapabilityBoundingSet= \
+            --property=PrivateTmp=yes --property=ProtectSystem=strict --property=ProtectHome=tmpfs \
+            --property=TemporaryFileSystem=/run --property=BindPaths="$PWD" --property=ReadWritePaths="$PWD" \
+            --property=BindReadOnlyPaths="$PLAYWRIGHT_BROWSERS_PATH:/opt/ci-browsers" \
+            --property=RuntimeMaxSec=4800 --property=TimeoutStopSec=15 \
+            "${network[@]}" /usr/bin/env -i PATH="$node_dir:/usr/bin:/bin" HOME=/tmp LANG=C.UTF-8 LC_ALL=C.UTF-8 CI=true \
+            PLAYWRIGHT_BROWSERS_PATH=/opt/ci-browsers SOP_PLUS_OPERATIONS_VERIFY_DISPOSABLE=1 \
+            SOP_PLUS_CI_RUNTIME_ROOT=/tmp SOP_PLUS_OBJECT_STORE=filesystem SOP_PLUS_OFFICE_EDITOR=disabled \
+            SOP_PLUS_CI_BROWSER_LANE="$SOP_PLUS_CI_BROWSER_LANE" SOP_PLUS_CI_PLAN="$SOP_PLUS_CI_PLAN" \
+            "${database[@]}" "${command[@]}"
       - name: Record suite timings
         if: ${{ !cancelled() && (steps.suites.outcome == 'success' || steps.suites.outcome == 'failure') }}
         run: |
           if [[ -f .runtime/ci-browser-timings.json ]]; then
             jq -r 'to_entries[] | "Browser \(.key) — \(.value)s  "' .runtime/ci-browser-timings.json >> "$GITHUB_STEP_SUMMARY"
           fi
-
-      - name: Remove owned browser resources
-        id: cleanup
-        if: ${{ always() && steps.volume.outcome != 'skipped' && steps.volume.outcome != '' }}
-        timeout-minutes: 2
-        run: |
-          [[ "$BROWSER_CONTAINER" =~ ^sop-plus-ci-browser-[1-9][0-9]*-[1-9][0-9]*-[1-9][0-9]*$ ]]
-          id=$(docker ps -aq --no-trunc --filter "name=^/${BROWSER_CONTAINER}$")
-          if [[ -n "$id" ]]; then
-            [[ "$id" =~ ^[a-f0-9]{64}$ ]]
-            docker rm -f "$id"
-          fi
-          docker volume rm "$BROWSER_CONTAINER-runtime"
 
       - *verify

@@ -40,7 +40,7 @@ jobs:
   services:
     name: Check optional PostgreSQL service (${{ matrix.database }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 3
+    timeout-minutes: 10
     strategy:
       matrix:
         database: [true, false]
@@ -48,11 +48,12 @@ jobs:
       postgres:
         image: ${{ matrix.database && 'pgvector/pgvector:pg17' || '' }}
         env:
+          POSTGRES_USER: sop_plus_ci
           POSTGRES_PASSWORD: disposable-ci-only
         ports:
           - 5432
         options: >-
-          --health-cmd "pg_isready -U postgres"
+          --health-cmd "pg_isready -U sop_plus_ci"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 12
@@ -66,7 +67,23 @@ jobs:
         run: |
           if [[ "$ENABLED" == true ]]; then
             [[ -n "$PGPORT" && "$NETWORK" != none ]]
-            psql -h 127.0.0.1 -U postgres -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION vector'
+            psql -h 127.0.0.1 -U sop_plus_ci -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION vector'
           else
             [[ -z "$PGPORT" && "$NETWORK" == none ]]
           fi
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "22"
+          package-manager-cache: false
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5
+        with:
+          version: "10.28.2"
+          cache: false
+      - name: Exercise the native browser steps on a synthetic checkout
+        env:
+          POSTGRES_ID: ${{ job.services.postgres.id }}
+          DATABASE: ${{ matrix.database }}
+        run: /usr/bin/python3 -B tests/native_browser.py
