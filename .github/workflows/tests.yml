@@ -441,6 +441,26 @@ jobs:
       - *validate
       - *checkout
       - *candidate
+      - name: Fetch the Stable UI source pinned in the candidate
+        id: stable-source
+        if: matrix.lane != 'workflows'
+        env:
+          SOURCE_READ_TOKEN: ${{ secrets.SOP_PLUS_GH }}
+        run: |
+          # Run only trusted commands while credentials are present.
+          path=config/stable-ui.json
+          if ! git cat-file -e "$SOURCE_SHA:$path" 2>/dev/null; then exit 0; fi
+          stable_sha=$(git show "$SOURCE_SHA:$path" | jq -er '.revision | strings | select(test("^[0-9a-f]{40}$"))')
+          [[ "$stable_sha" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$(git cat-file -t "$stable_sha" 2>/dev/null)" != commit ]]; then
+            auth=$(printf 'x-access-token:%s' "${SOURCE_READ_TOKEN:?}" | base64 -w 0)
+            echo "::add-mask::$auth"
+            SOP_PLUS_STABLE_AUTH="AUTHORIZATION: basic $auth" \
+              git --config-env=http.https://github.com/.extraheader=SOP_PLUS_STABLE_AUTH \
+                -c credential.helper= fetch --depth=1 --no-tags --no-recurse-submodules \
+                https://github.com/weavertech-group/sop-plus.git "$stable_sha"
+          fi
+          test "$(git cat-file -t "$stable_sha")" = commit
       - *node
       - *pnpm
       - *install
@@ -458,16 +478,22 @@ jobs:
             (.tools.media // (if $runtime == "full" then "full" else "none" end)) as $media |
             (.tools.clientModes // (if $plan.checks.buildE2eClient then
                 ((.clientModes // ["auth","noauth"]) | join(",")) else "none" end)) as $modes |
+            (if .tools | has("organizationUi") then .tools.organizationUi else false end) as $organizationUi |
+            ((.activeSuites // []) | if type == "array" then index("organization-ui") != null else false end)
+              as $hasOrganizationUiSuite |
             if (($runtime | IN("none","chromium","full")) and
                 ($media | IN("none","pdf","full")) and
                 (($runtime == "full") == ($media != "none")) and
                 (($runtime == "none") == (.mode == "none")) and
                 ($modes | IN("none","auth","noauth","auth,noauth")) and
+                ($organizationUi == ($hasOrganizationUiSuite and env.SOP_PLUS_CI_BROWSER_LANE != "workflows")) and
+                (if $organizationUi then $runtime == "full" and $plan.browserPostgres else true end) and
                 ((.tools.lane // "all") == env.SOP_PLUS_CI_BROWSER_LANE) and
                 (env.SOP_PLUS_CI_BROWSER_LANE == "all" or ($plan.mode == "full" and .mode == "full")) and
                 ($runtime == "none" or (.tools.playwright // $version) == $version))
             then "runtime=\($runtime)","media=\($media)","clientModes=\($modes)","version=\($version)",
-                 "database=\($plan.browserPostgres // false)","grouped=\(.activeSuites | type == "object")"
+                 "database=\($plan.browserPostgres // false)","grouped=\(.activeSuites | type == "object")",
+                 "organizationUi=\($organizationUi)"
             else error("Invalid browser tool selection") end
           ' "$SOP_PLUS_CI_PLAN" >> "$GITHUB_OUTPUT"
 
@@ -520,6 +546,11 @@ jobs:
                 auth|noauth) node scripts/build-e2e-client.mjs --force "--$MODES-only" ;;
                 *) exit 2 ;;
               esac
+
+      - name: Build the release Preview and pinned Stable clients for self-host
+        id: organization-ui
+        if: steps.plan.outputs.organizationUi == 'true'
+        run: node scripts/verify-organization-ui.mjs --build .runtime/organization-ui-build
 
       - name: Verify native Chromium and selected conversions
         id: smoke
