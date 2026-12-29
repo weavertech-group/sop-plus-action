@@ -54,6 +54,7 @@ jobs:
   host:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
+    cache-mode: read
     timeout-minutes: 180
     env:
       SOP_PLUS_TEST_PGVECTOR: "1"
@@ -168,17 +169,37 @@ jobs:
             "go=\(.checks.workbuddyWindows)"
           ' "$SOP_PLUS_CI_PLAN" >> "$GITHUB_OUTPUT"
 
+      - &restore-media
+        name: Restore document and media archives
+        if: steps.plan.outputs.media == 'true' || steps.plan.outputs.media == 'full'
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/apt-archives/*.deb
+          key: apt-noble-x64-media-v1-${{ github.run_id }}
+          restore-keys: apt-noble-x64-media-v1-
+
       - &media
         name: Install document and media tools
         if: steps.plan.outputs.media == 'true'
         timeout-minutes: 8
-        run: |
-          packages=(python3 ffmpeg poppler-utils libreoffice-writer libreoffice-calc libreoffice-impress)
-          installed=$(dpkg-query -W -f='${db:Status-Status}\n' "${packages[@]}" | grep -cx installed || true)
+        env:
+          MEDIA: host
+        run: &install-packages |
+          case "$MEDIA" in
+            host) packages=(python3 ffmpeg poppler-utils libreoffice-writer libreoffice-calc libreoffice-impress) ;;
+            full) packages=(fonts-noto-cjk python3 ffmpeg poppler-utils poppler-data libreoffice-writer libreoffice-calc) ;;
+            pdf) packages=(fonts-noto-cjk poppler-utils poppler-data) ;;
+            none) packages=(fonts-noto-cjk) ;;
+            *) exit 2 ;;
+          esac
+          installed=$(dpkg-query -W -f='${db:Status-Status}\n' "${packages[@]}" 2>/dev/null | grep -cx installed || true)
           if [[ "$installed" != "${#packages[@]}" ]]; then
-            sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 update
-            sudo env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=2 -o DPkg::Lock::Timeout=120 \
-              install --yes --no-install-recommends "${packages[@]}"
+            # APT resolves versions from current indexes and downloads any missing archives.
+            mkdir -p "$RUNNER_TEMP/apt-archives/partial"
+            options=(-o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::Languages=none)
+            sudo apt-get "${options[@]}" update
+            sudo env DEBIAN_FRONTEND=noninteractive apt-get "${options[@]}" -o DPkg::Lock::Timeout=120 \
+              -o Dir::Cache::archives="$RUNNER_TEMP/apt-archives" install --yes --no-install-recommends "${packages[@]}"
           fi
 
       - name: Set up Go for WorkBuddy
@@ -387,6 +408,7 @@ jobs:
   archive:
     if: *split-archive
     runs-on: ubuntu-24.04
+    cache-mode: read
     timeout-minutes: 60
     env:
       SOP_PLUS_TEST_PGVECTOR: "1"
@@ -412,6 +434,7 @@ jobs:
         run: |
           jq -er 'if (.vitest.archive | type) == "array" then "media=\(.vitest.archive | length > 0)"
             else error("Missing archive test selection") end' "$SOP_PLUS_CI_PLAN" >> "$GITHUB_OUTPUT"
+      - *restore-media
       - *media
       - name: Vitest archive
         id: archive
@@ -489,13 +512,24 @@ jobs:
                 ($organizationUi == ($hasOrganizationUiSuite and env.SOP_PLUS_CI_BROWSER_LANE != "workflows")) and
                 (if $organizationUi then $runtime == "full" and $plan.browserPostgres else true end) and
                 ((.tools.lane // "all") == env.SOP_PLUS_CI_BROWSER_LANE) and
-                (env.SOP_PLUS_CI_BROWSER_LANE == "all" or ($plan.mode == "full" and .mode == "full")) and
+                (env.SOP_PLUS_CI_BROWSER_LANE == "all" or
+                  (($plan.mode | IN("full","selective")) and .mode == "full" and
+                   (env.SOP_PLUS_CI_BROWSER_LANE | IN("workflows","journeys")))) and
                 ($runtime == "none" or (.tools.playwright // $version) == $version))
             then "runtime=\($runtime)","media=\($media)","clientModes=\($modes)","version=\($version)",
                  "database=\($plan.browserPostgres // false)","grouped=\(.activeSuites | type == "object")",
                  "organizationUi=\($organizationUi)"
             else error("Invalid browser tool selection") end
           ' "$SOP_PLUS_CI_PLAN" >> "$GITHUB_OUTPUT"
+
+      - *restore-media
+      - name: Restore browser font archives
+        if: steps.plan.outputs.runtime != 'none'
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/apt-archives/*.deb
+          key: apt-noble-x64-fonts-v1-${{ github.run_id }}
+          restore-keys: apt-noble-x64-fonts-v1-
 
       - name: Restore only the matching Playwright binaries
         if: steps.plan.outputs.runtime != 'none'
@@ -520,20 +554,7 @@ jobs:
             if: steps.plan.outputs.runtime != 'none'
             env:
               MEDIA: ${{ steps.plan.outputs.media }}
-            run: |
-              packages=(fonts-noto-cjk)
-              case "$MEDIA" in
-                full) packages+=(python3 ffmpeg poppler-utils poppler-data libreoffice-writer libreoffice-calc) ;;
-                pdf) packages+=(poppler-utils poppler-data) ;;
-                none) ;;
-                *) exit 2 ;;
-              esac
-              installed=$(dpkg-query -W -f='${db:Status-Status}\n' "${packages[@]}" 2>/dev/null | grep -cx installed || true)
-              if [[ "$installed" != "${#packages[@]}" ]]; then
-                sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 update
-                sudo env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=2 -o DPkg::Lock::Timeout=120 \
-                  install --yes --no-install-recommends "${packages[@]}"
-              fi
+            run: *install-packages
 
           - name: Build Playwright clients and fixtures
             id: clients

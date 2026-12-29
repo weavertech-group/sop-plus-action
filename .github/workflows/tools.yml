@@ -1,4 +1,4 @@
-name: Cache Chromium
+name: Cache native test tools
 
 on:
   push:
@@ -10,7 +10,7 @@ permissions: {}
 cache-mode: write
 
 concurrency:
-  group: cache-browser-tools
+  group: cache-native-tools
   cancel-in-progress: false
 
 jobs:
@@ -50,3 +50,35 @@ jobs:
         run: |
           npm exec --yes --ignore-scripts --package="playwright@$VERSION" -- playwright install chromium
           rm -rf "$PLAYWRIGHT_BROWSERS_PATH/.links"
+
+  archives:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [media, fonts]
+    steps:
+      # No checkout or application code in the cache writer.
+      - name: Download Ubuntu packages without installing them
+        shell: bash
+        env:
+          PROFILE: ${{ matrix.profile }}
+        run: |
+          case "$PROFILE" in
+            media) packages=(python3 ffmpeg poppler-utils libreoffice-writer libreoffice-calc libreoffice-impress) ;;
+            fonts) packages=(fonts-noto-cjk poppler-data) ;;
+            *) exit 2 ;;
+          esac
+          mkdir -p "$RUNNER_TEMP/downloads/partial" "$RUNNER_TEMP/apt-archives"
+          options=(-o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::Languages=none)
+          sudo apt-get "${options[@]}" update
+          sudo apt-get "${options[@]}" -o Dir::Cache::archives="$RUNNER_TEMP/downloads" \
+            install --download-only --yes --no-install-recommends "${packages[@]}"
+          find "$RUNNER_TEMP/downloads" -maxdepth 1 -type f -name '*.deb' -exec cp -t "$RUNNER_TEMP/apt-archives" {} +
+      - name: Save only downloaded Debian archives
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/apt-archives/*.deb
+          key: apt-noble-x64-${{ matrix.profile }}-v1-${{ github.run_id }}-${{ github.run_attempt }}

@@ -12,9 +12,11 @@ import yaml
 
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/tests.yml"
 WORKFLOW_DATA = yaml.safe_load(WORKFLOW.read_text())
+PUBLISHERS = yaml.safe_load((WORKFLOW.parent / "tools.yml").read_text())["jobs"]
 BROWSER = WORKFLOW_DATA["jobs"]["browser"]
 STEPS = [step for group in BROWSER["steps"] for step in group.get("parallel", [group])]
 COMMANDS = {step["id"]: step["run"] for step in STEPS if "id" in step and "run" in step}
+COMMANDS["download"] = PUBLISHERS["archives"]["steps"][0]["run"]
 
 CLI = r"""#!/usr/bin/env python3
 import json, os, sys
@@ -46,6 +48,11 @@ if name == "git":
         Path("stable-fetched").touch()
 if name == "sudo" and "bash" in args:
     os.execvp("bash", args[args.index("bash"):])
+if name == "sudo" and "--download-only" in args:
+    folder = Path(next(arg.split("=", 1)[1] for arg in args if arg.startswith("Dir::Cache::archives=")))
+    (folder / "lock").touch()
+    (folder / "partial" / "unfinished.deb").touch()
+    (folder / (os.environ["PROFILE"] + ".deb")).touch()
 """
 
 
@@ -68,6 +75,7 @@ class BrowserSteps(unittest.TestCase):
             capture_output=True, text=True, timeout=10,
             env={
                 "PATH": f"{self.root}:{os.environ['PATH']}",
+                "RUNNER_TEMP": str(self.root),
                 "GITHUB_OUTPUT": str(self.root / "outputs"), "SOP_PLUS_CI_PLAN": str(self.root / "plan"),
                 "PLAYWRIGHT_BROWSERS_PATH": str(self.root / "pw"), "VERSION": "1.23.4",
                 "SOP_PLUS_CI_BROWSER_LANE": "all", "DATABASE": "false", "GROUPED": "false",
@@ -100,6 +108,13 @@ class BrowserSteps(unittest.TestCase):
         (self.root / "plan").write_text(json.dumps(plan))
         self.step("plan", SOP_PLUS_CI_BROWSER_LANE="workflows")
         self.step("plan", status=5)
+        plan["mode"] = "selective"
+        (self.root / "plan").write_text(json.dumps(plan))
+        self.step("plan", SOP_PLUS_CI_BROWSER_LANE="workflows")
+        for invalid in ("selective", "none"):
+            partial = {**plan, "browser": {**plan["browser"], "mode": invalid}}
+            (self.root / "plan").write_text(json.dumps(partial))
+            self.step("plan", status=5, SOP_PLUS_CI_BROWSER_LANE="workflows")
         for key, value in (("media", "none"), ("playwright", "2.0.0"), ("clientModes", "auth\ninjected=yes")):
             bad = json.loads(json.dumps(plan))
             bad["browser"]["tools"][key] = value
@@ -154,16 +169,53 @@ class BrowserSteps(unittest.TestCase):
         self.assertNotIn("permissions", BROWSER)
         for job in WORKFLOW_DATA["jobs"].values():
             self.assertIn(job.get("cache-mode", WORKFLOW_DATA["cache-mode"]), ("read", "none"))
-        restore, = [step for step in STEPS if step.get("uses", "").startswith("actions/cache/")]
+        restore, = [step for step in STEPS if step.get("with", {}).get("path", "").endswith("/pw-browsers")]
         self.assertTrue(restore["uses"].startswith("actions/cache/restore@"))
         self.assertNotIn("restore-keys", restore["with"])
         self.assertEqual(restore["with"]["path"], "${{ runner.temp }}/pw-browsers")
-        publisher = yaml.safe_load((WORKFLOW.parent / "tools.yml").read_text())["jobs"]["tools"]
+        publisher = PUBLISHERS["tools"]
         cache, = [step for step in publisher["steps"] if step.get("id") == "cache"]
         self.assertEqual(cache["with"]["path"], restore["with"]["path"])
         self.assertEqual(cache["with"]["key"], restore["with"]["key"].replace("steps.plan", "steps.version"))
         self.assertEqual(publisher["steps"][0]["with"]["sparse-checkout"], "/package.json")
         self.assertFalse(publisher["steps"][0]["with"]["persist-credentials"])
+
+    def test_only_main_seeds_archives_and_each_job_restores_its_own_tools(self):
+        writer = PUBLISHERS["archives"]
+        self.assertEqual(writer["if"], "github.ref == 'refs/heads/main'")
+        download, save = writer["steps"]
+        self.assertNotIn("uses", download)
+        self.assertTrue(save["uses"].startswith("actions/cache/save@"))
+        self.assertEqual(save["with"]["path"], "${{ runner.temp }}/apt-archives/*.deb")
+        for job, profiles in (("host", ["media"]), ("archive", ["media"]), ("browser", ["media", "fonts"])):
+            consumer = WORKFLOW_DATA["jobs"][job]
+            self.assertEqual(consumer["cache-mode"], "read")
+            restores = [step for step in consumer["steps"] if "restore-keys" in step.get("with", {})]
+            self.assertEqual(len(restores), len(profiles))
+            for step, profile in zip(restores, profiles):
+                self.assertTrue(step["uses"].startswith("actions/cache/restore@"))
+                self.assertEqual(step["with"]["path"], save["with"]["path"])
+                prefix = save["with"]["key"].replace("${{ matrix.profile }}", profile).split("${{ github.run_id }}")[0]
+                self.assertEqual(step["with"]["restore-keys"], prefix)
+                self.assertIn("steps.plan.outputs.", step["if"])
+        for job in ("host", "archive"):
+            install, = [step for step in WORKFLOW_DATA["jobs"][job]["steps"] if step.get("env", {}).get("MEDIA") == "host"]
+            self.assertEqual(install["run"], COMMANDS["packages"])
+
+    def test_cold_and_warm_installs_resolve_current_packages_and_exclude_partial_downloads(self):
+        archives = self.root / "apt-archives"
+        cold = self.step("packages", MEDIA="host")
+        self.assertIn("libreoffice-impress", cold[-1])
+        self.assertIn(f"Dir::Cache::archives={archives}", cold[-1])
+        for profile in ("media", "fonts"):
+            update, download = self.step("download", PROFILE=profile)
+            self.assertIn("update", update)
+            self.assertIn("--download-only", download)
+            self.assertEqual("fonts-noto-cjk" in download, profile == "fonts")
+            self.assertEqual("ffmpeg" in download, profile == "media")
+        self.assertEqual(sorted(p.name for p in archives.iterdir()), ["fonts.deb", "media.deb", "partial"])
+        self.assertEqual(self.step("packages", MEDIA="host"), cold)
+        self.step("packages", MEDIA="host", FAIL="libreoffice-impress", status=42)
 
     def test_native_dependencies_and_install_failures(self):
         for media in ("none", "pdf", "full"):
